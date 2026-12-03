@@ -1,4 +1,6 @@
-﻿class StockPerformanceModel {
+import '../utils/egx_symbol.dart';
+
+class StockPerformanceModel {
   final String ticker;
   final Map<String, dynamic> perf;
   final String? serverTime;
@@ -16,15 +18,20 @@
     );
   }
 
-  factory StockPerformanceModel.fromJson(Map<String, dynamic> json) {
+  factory StockPerformanceModel.fromJson(
+    Map<String, dynamic> json, {
+    String? symbol,
+  }) {
     final resp = json['response'];
 
     Map<String, dynamic>? map;
 
-    if (resp is List && resp.isNotEmpty && resp.first is Map) {
-      map = Map<String, dynamic>.from(resp.first as Map);
+    if (resp is List && resp.isNotEmpty) {
+      map = EgxSymbol.pickPreferred(resp, symbol: symbol);
     } else if (resp is Map) {
-      map = Map<String, dynamic>.from(resp);
+      final responseMap = Map<String, dynamic>.from(resp);
+      map = EgxSymbol.pickPreferredEntry(responseMap, symbol: symbol) ??
+          responseMap;
     }
 
     if (map == null) {
@@ -34,8 +41,9 @@
     final t = (map['ticker'] ?? map['symbol'] ?? map['s'] ?? '').toString();
 
     final perfRaw = map['perf'];
-    final perfMap =
-        perfRaw is Map ? Map<String, dynamic>.from(perfRaw) : <String, dynamic>{};
+    final perfMap = perfRaw is Map
+        ? Map<String, dynamic>.from(perfRaw)
+        : <String, dynamic>{};
 
     final info = json['info'];
     final infoMap =

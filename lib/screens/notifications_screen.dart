@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../core/models/stock_model.dart';
 import '../core/services/stock_service.dart';
+import '../core/utils/egx_symbol.dart';
 import '../services/push_notification_service.dart';
 import 'price_alerts_screen.dart';
 import 'stock_detail_screen.dart';
@@ -59,7 +60,8 @@ class AppNotificationItem {
       subtitle: (json['subtitle'] ?? '').toString(),
       changePercent: (json['changePercent'] as num?)?.toDouble() ?? 0.0,
       isGain: json['isGain'] == true,
-      timestamp: DateTime.tryParse(json['timestamp']?.toString() ?? '') ?? DateTime.now(),
+      timestamp: DateTime.tryParse(json['timestamp']?.toString() ?? '') ??
+          DateTime.now(),
       isRead: json['isRead'] == true,
     );
   }
@@ -99,13 +101,49 @@ class NotificationsScreen extends StatefulWidget {
     }
   }
 
+  static Future<void> appendIncomingNotification(
+    AppNotificationItem item,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final rawList = prefs.getStringList(storageKey) ?? <String>[];
+      final existing = <AppNotificationItem>[];
+      for (final raw in rawList) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            existing.add(AppNotificationItem.fromJson(decoded));
+          }
+        } catch (_) {}
+      }
+
+      if (existing.any((e) => e.id == item.id)) {
+        return;
+      }
+
+      existing.insert(0, item);
+      if (existing.length > 100) {
+        existing.removeRange(100, existing.length);
+      }
+
+      await prefs.setBool(hasSeededKey, true);
+      await prefs.setStringList(
+        storageKey,
+        existing.map((e) => jsonEncode(e.toJson())).toList(),
+      );
+      unreadCountNotifier.value = existing.where((e) => !e.isRead).length;
+    } catch (_) {}
+  }
+
   @override
   State<NotificationsScreen> createState() => _NotificationsScreenState();
 }
 
-class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsBindingObserver {
+class _NotificationsScreenState extends State<NotificationsScreen>
+    with WidgetsBindingObserver {
   static const String _storageKey = NotificationsScreen.storageKey;
-  static const String _bannerDismissedKey = NotificationsScreen.bannerDismissedKey;
+  static const String _bannerDismissedKey =
+      NotificationsScreen.bannerDismissedKey;
   static const String _hasSeededKey = NotificationsScreen.hasSeededKey;
 
   List<AppNotificationItem> _notifications = [];
@@ -136,7 +174,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
 
   Future<void> _checkNotificationStatus() async {
     try {
-      final enabled = await PushNotificationService.instance.areNotificationsEnabled();
+      final enabled =
+          await PushNotificationService.instance.areNotificationsEnabled();
       if (mounted) {
         setState(() {
           _areNotificationsEnabled = enabled;
@@ -146,7 +185,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
   }
 
   Future<void> _handleActivateNotifications() async {
-    final isAlreadyGranted = await PushNotificationService.instance.areNotificationsEnabled();
+    final isAlreadyGranted =
+        await PushNotificationService.instance.areNotificationsEnabled();
     if (isAlreadyGranted) {
       if (mounted) {
         setState(() => _areNotificationsEnabled = true);
@@ -165,7 +205,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
       return;
     }
 
-    final granted = await PushNotificationService.instance.requestNotificationPermission();
+    final granted =
+        await PushNotificationService.instance.requestNotificationPermission();
     if (granted) {
       if (mounted) {
         setState(() => _areNotificationsEnabled = true);
@@ -272,7 +313,9 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
             subtitle: 'أبوقير للأسمدة أقل من 1.50',
             changePercent: -1.44,
             isGain: false,
-            timestamp: now.subtract(const Duration(days: 1)).copyWith(hour: 13, minute: 15),
+            timestamp: now
+                .subtract(const Duration(days: 1))
+                .copyWith(hour: 13, minute: 15),
             isRead: true,
           ),
           AppNotificationItem(
@@ -315,7 +358,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
   Future<void> _saveNotificationsList() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final stringList = _notifications.map((n) => jsonEncode(n.toJson())).toList();
+      final stringList =
+          _notifications.map((n) => jsonEncode(n.toJson())).toList();
       await prefs.setStringList(_storageKey, stringList);
     } catch (_) {}
   }
@@ -352,7 +396,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
           title: const Text(
             'مسح جميع الإشعارات',
             style: TextStyle(
@@ -440,12 +485,15 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
       await _saveNotificationsList();
     }
 
-    final cleanSymbol = item.symbol.replaceAll('EGX:', '').trim().toUpperCase();
+    final cleanSymbol = EgxSymbol.stripExchange(item.symbol);
+    final egxSymbol = EgxSymbol.qualify(item.symbol);
     final matchedStock = _allStocks.firstWhere(
-      (s) => s.symbol.toUpperCase().contains(cleanSymbol) || s.id.toUpperCase() == cleanSymbol,
+      (s) =>
+          EgxSymbol.matches(s.symbol, item.symbol) ||
+          s.id.toUpperCase() == cleanSymbol,
       orElse: () => StockModel(
         id: cleanSymbol,
-        symbol: item.symbol,
+        symbol: egxSymbol,
         name: item.stockName,
         arabicName: item.stockName,
         price: 24.50,
@@ -457,7 +505,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
     if (mounted) {
       Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => StockDetailScreen(stock: matchedStock)),
+        MaterialPageRoute(
+            builder: (_) => StockDetailScreen(stock: matchedStock)),
       );
     }
   }
@@ -607,13 +656,16 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
                   onTap: () async {
                     Navigator.pop(ctx);
                     try {
-                      await AppSettings.openAppSettings(type: AppSettingsType.notification);
+                      await AppSettings.openAppSettings(
+                          type: AppSettingsType.notification);
                     } catch (_) {
                       try {
                         await AppSettings.openAppSettings();
                       } catch (_) {
                         try {
-                          final uri = Uri.parse(isIos ? 'app-settings:' : 'package:com.almurakib.egyptappstocks');
+                          final uri = Uri.parse(isIos
+                              ? 'app-settings:'
+                              : 'package:com.almurakib.egyptappstocks');
                           if (await canLaunchUrl(uri)) {
                             await launchUrl(uri);
                           }
@@ -738,7 +790,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
         ),
         body: _loading
             ? const Center(
-                child: CircularProgressIndicator(color: Color(0xFFDC2626), strokeWidth: 2),
+                child: CircularProgressIndicator(
+                    color: Color(0xFFDC2626), strokeWidth: 2),
               )
             : _notifications.isEmpty
                 ? _buildEmptyState()
@@ -754,7 +807,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
   Widget _buildEmptyState() {
     return Column(
       children: [
-        if (!_bannerDismissed && !_areNotificationsEnabled) _buildWarningBanner(),
+        if (!_bannerDismissed && !_areNotificationsEnabled)
+          _buildWarningBanner(),
         Expanded(
           child: Center(
             child: Padding(
@@ -815,7 +869,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
                     onTap: () {
                       Navigator.push(
                         context,
-                        MaterialPageRoute(builder: (_) => const PriceAlertsScreen()),
+                        MaterialPageRoute(
+                            builder: (_) => const PriceAlertsScreen()),
                       );
                     },
                     borderRadius: BorderRadius.circular(10),
@@ -878,16 +933,20 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
       padding: const EdgeInsets.only(bottom: 24),
       children: [
         // 1. Warning Banner (Image 3)
-        if (!_bannerDismissed && !_areNotificationsEnabled) _buildWarningBanner(),
+        if (!_bannerDismissed && !_areNotificationsEnabled)
+          _buildWarningBanner(),
 
         // 2. Section: اليوم
-        if (todayItems.isNotEmpty) _buildSection(title: 'اليوم', items: todayItems),
+        if (todayItems.isNotEmpty)
+          _buildSection(title: 'اليوم', items: todayItems),
 
         // 3. Section: أمس
-        if (yesterdayItems.isNotEmpty) _buildSection(title: 'أمس', items: yesterdayItems),
+        if (yesterdayItems.isNotEmpty)
+          _buildSection(title: 'أمس', items: yesterdayItems),
 
         // 4. Section: أقدم
-        if (olderItems.isNotEmpty) _buildSection(title: 'أقدم', items: olderItems),
+        if (olderItems.isNotEmpty)
+          _buildSection(title: 'أقدم', items: olderItems),
       ],
     );
   }
@@ -986,7 +1045,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
       children: [
         // Section Header
         Padding(
-          padding: const EdgeInsets.only(top: 14, bottom: 8, right: 16, left: 16),
+          padding:
+              const EdgeInsets.only(top: 14, bottom: 8, right: 16, left: 16),
           child: Text(
             title,
             style: const TextStyle(
@@ -1005,7 +1065,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
             color: hasUnread ? const Color(0xFFFEF2F2) : Colors.white,
             borderRadius: BorderRadius.circular(16),
             border: Border.all(
-              color: hasUnread ? const Color(0xFFFEE2E2) : const Color(0xFFE5E7EB),
+              color:
+                  hasUnread ? const Color(0xFFFEE2E2) : const Color(0xFFE5E7EB),
             ),
           ),
           clipBehavior: Clip.antiAlias,
@@ -1023,7 +1084,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
                       alignment: Alignment.centerLeft,
                       padding: const EdgeInsets.symmetric(horizontal: 20),
                       color: const Color(0xFFDC2626),
-                      child: const Icon(Icons.delete_outline, color: Colors.white),
+                      child:
+                          const Icon(Icons.delete_outline, color: Colors.white),
                     ),
                     onDismissed: (_) => _deleteNotification(item),
                     child: _buildNotificationItemRow(item),
@@ -1032,7 +1094,9 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
                     Divider(
                       height: 1,
                       thickness: 1,
-                      color: hasUnread ? const Color(0xFFFEE2E2) : const Color(0xFFF1F5F9),
+                      color: hasUnread
+                          ? const Color(0xFFFEE2E2)
+                          : const Color(0xFFF1F5F9),
                     ),
                 ],
               );
@@ -1143,16 +1207,21 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
-                color: isGain ? const Color(0xFFDCFCE7) : const Color(0xFFFEE2E2),
+                color:
+                    isGain ? const Color(0xFFDCFCE7) : const Color(0xFFFEE2E2),
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    isGain ? Icons.arrow_drop_up_rounded : Icons.arrow_drop_down_rounded,
+                    isGain
+                        ? Icons.arrow_drop_up_rounded
+                        : Icons.arrow_drop_down_rounded,
                     size: 15,
-                    color: isGain ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+                    color: isGain
+                        ? const Color(0xFF16A34A)
+                        : const Color(0xFFDC2626),
                   ),
                   Text(
                     changeText,
@@ -1160,7 +1229,9 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
                       fontFamily: 'Tajawal',
                       fontSize: 11.5,
                       fontWeight: FontWeight.w800,
-                      color: isGain ? const Color(0xFF16A34A) : const Color(0xFFDC2626),
+                      color: isGain
+                          ? const Color(0xFF16A34A)
+                          : const Color(0xFFDC2626),
                     ),
                   ),
                 ],
@@ -1189,13 +1260,15 @@ class _NotificationsScreenState extends State<NotificationsScreen> with WidgetsB
       if (diff.inHours <= 10) return 'منذ ${diff.inHours} ساعات';
       return 'منذ ${diff.inHours} ساعة';
     } else if (diff.inDays <= 2 && now.day - time.day == 1) {
-      final hour = time.hour > 12 ? time.hour - 12 : (time.hour == 0 ? 12 : time.hour);
+      final hour =
+          time.hour > 12 ? time.hour - 12 : (time.hour == 0 ? 12 : time.hour);
       final period = time.hour >= 12 ? 'م' : 'ص';
       final min = time.minute.toString().padLeft(2, '0');
       final hourStr = hour.toString().padLeft(2, '0');
       return 'أمس . $hourStr:$min $period';
     } else {
-      final hour = time.hour > 12 ? time.hour - 12 : (time.hour == 0 ? 12 : time.hour);
+      final hour =
+          time.hour > 12 ? time.hour - 12 : (time.hour == 0 ? 12 : time.hour);
       final period = time.hour >= 12 ? 'م' : 'ص';
       final min = time.minute.toString().padLeft(2, '0');
       final hourStr = hour.toString().padLeft(2, '0');

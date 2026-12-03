@@ -63,6 +63,12 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.almurakib.egyptappstocks.priceAlertsCheck</string>
 	</array>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>The app may access your location to determine your country for analytics purposes and improve user experience.</string>

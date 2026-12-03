@@ -110,17 +110,28 @@ class AppManagerApiService {
     return headers;
   }
 
+  DateTime? _rateLimitedUntil;
+
   Future<Map<String, dynamic>> _request({
     required String method,
     required String path,
     Map<String, String>? query,
     Map<String, dynamic>? body,
     String? token,
-    int retryCount = 2,
+    int retryCount = 1,
   }) async {
     final uri = _uri(path, query);
+    final now = DateTime.now();
+    if (_rateLimitedUntil != null && now.isBefore(_rateLimitedUntil!)) {
+      throw const AppManagerApiException(
+        'Too many requests. Cooling down.',
+        statusCode: 429,
+      );
+    }
 
-    for (var attempt = 1; attempt <= retryCount + 1; attempt++) {
+    final maxRetries = method.toUpperCase() == 'GET' ? retryCount.clamp(0, 1) : 0;
+
+    for (var attempt = 1; attempt <= maxRetries + 1; attempt++) {
       try {
         late http.Response response;
         final encodedBody = body == null ? null : jsonEncode(body);
@@ -173,7 +184,15 @@ class AppManagerApiService {
 
         final data = _decode(response);
         if (response.statusCode >= 200 && response.statusCode < 300) {
+          _rateLimitedUntil = null;
           return data;
+        }
+
+        if (response.statusCode == 429) {
+          final retryAfter = int.tryParse(response.headers['retry-after'] ?? '');
+          _rateLimitedUntil = DateTime.now().add(
+            Duration(seconds: (retryAfter ?? 30).clamp(15, 180)),
+          );
         }
 
         final message = _extractMessage(data) ??
@@ -182,7 +201,7 @@ class AppManagerApiService {
       } on AppManagerApiException {
         rethrow;
       } catch (error) {
-        if (attempt > retryCount) {
+        if (attempt > maxRetries) {
           throw AppManagerApiException(
             'Unable to connect to apps manager API at $uri. $error',
           );
@@ -822,5 +841,68 @@ class AppManagerApiService {
         'device_id': deviceId,
       },
     );
+  }
+
+  Future<void> registerGuestPushToken({
+    required String platform,
+    required String pushToken,
+    String provider = 'fcm',
+    String? deviceId,
+  }) async {
+    await _request(
+      method: 'POST',
+      path: '/push/device-token/guest',
+      body: <String, dynamic>{
+        'app_slug': AppManagerConfig.appSlug,
+        'platform': platform,
+        'provider': provider,
+        'token': pushToken,
+        'device_id': deviceId,
+        'metadata': <String, dynamic>{'registration_scope': 'guest'},
+      },
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> getPriceAlerts({
+    required String deviceId,
+    String? token,
+  }) async {
+    final data = await _request(
+      method: 'GET',
+      path: '/price-alerts',
+      token: token,
+      query: <String, String>{
+        'app_slug': AppManagerConfig.appSlug,
+        'device_id': deviceId,
+      },
+    );
+    final raw = data['alerts'];
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
+  Future<List<Map<String, dynamic>>> syncPriceAlerts({
+    required String deviceId,
+    required String platform,
+    required List<Map<String, dynamic>> alerts,
+    String? pushToken,
+    String? token,
+  }) async {
+    final data = await _request(
+      method: 'PUT',
+      path: '/price-alerts/sync',
+      token: token,
+      body: <String, dynamic>{
+        'app_slug': AppManagerConfig.appSlug,
+        'device_id': deviceId,
+        'platform': platform,
+        if (pushToken != null && pushToken.trim().isNotEmpty)
+          'push_token': pushToken.trim(),
+        'alerts': alerts,
+      },
+    );
+    final raw = data['alerts'];
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    return raw.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
   }
 }

@@ -1,5 +1,6 @@
 import '../services/live_socket_service.dart';
 import '../services/translation_service.dart';
+import '../utils/egx_symbol.dart';
 
 class StockModel {
   final String id;
@@ -266,12 +267,31 @@ class StockModel {
     );
   }
 
+  bool matchesSymbol(String rawSymbol) =>
+      EgxSymbol.matches(symbol, rawSymbol) ||
+      (id.isNotEmpty && EgxSymbol.matches(id, rawSymbol));
+
   StockModel applyLiveUpdate(LivePriceUpdate update) {
+    if (!canUseWebSocket || update.price <= 0) return this;
+    final nextPrice = update.price;
+    final effectivePrevClose = update.previousClose ??
+        previousClose ??
+        (price > 0 ? (price - change) : null);
+
+    double? resolvedChange = update.change;
+    double? resolvedChangePercent = update.changePercent;
+
+    if (effectivePrevClose != null && effectivePrevClose > 0) {
+      resolvedChange ??= nextPrice - effectivePrevClose;
+      resolvedChangePercent ??=
+          ((nextPrice - effectivePrevClose) / effectivePrevClose) * 100.0;
+    }
+
     return copyWith(
-      price: update.price,
-      change: update.change ?? change,
-      changePercent: update.changePercent ?? changePercent,
-      previousClose: update.previousClose ?? previousClose,
+      price: nextPrice,
+      change: resolvedChange ?? change,
+      changePercent: resolvedChangePercent ?? changePercent,
+      previousClose: effectivePrevClose ?? previousClose,
       open: update.open ?? open,
       high: update.high ?? high,
       low: update.low ?? low,

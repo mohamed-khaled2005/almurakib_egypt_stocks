@@ -1,9 +1,11 @@
 // lib/screens/market_today_screen.dart
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/models/stock_model.dart';
-import '../core/services/stock_service.dart';
 import '../core/services/favorites_service.dart';
+import '../core/services/live_socket_service.dart';
+import '../core/services/stock_service.dart';
 import '../core/utils/constants.dart';
 import '../widgets/stock_list_item.dart';
 import 'stock_detail_screen.dart';
@@ -26,6 +28,9 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
   bool _loading = true;
   String? _error;
 
+  StreamSubscription<LivePriceUpdate>? _socketSub;
+  VoidCallback? _favListener;
+
   static const int _perPage = 500;
   static const int _limit = 20;
 
@@ -33,7 +38,35 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
+    _favListener = () {
+      if (!mounted) return;
+      setState(() {
+        _favoriteSymbols = FavoritesService.favoritesNotifier.value;
+      });
+    };
+    FavoritesService.favoritesNotifier.addListener(_favListener!);
     _loadData();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted) return;
+    final nextGainers = StockService.mergeSocketUpdateIntoList(_gainers, update);
+    final nextLosers = StockService.mergeSocketUpdateIntoList(_losers, update);
+    final gChanged = !identical(nextGainers, _gainers);
+    final lChanged = !identical(nextLosers, _losers);
+    if (!gChanged && !lChanged) return;
+
+    setState(() {
+      if (gChanged) {
+        _gainers = List<StockModel>.from(nextGainers)
+          ..sort((a, b) => b.changePercent.compareTo(a.changePercent));
+      }
+      if (lChanged) {
+        _losers = List<StockModel>.from(nextLosers)
+          ..sort((a, b) => a.changePercent.compareTo(b.changePercent));
+      }
+    });
   }
 
   Future<void> _loadData() async {
@@ -316,17 +349,22 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => StockDetailScreen(stock: stock)),
-    ).then((_) async {
-      final favs = await FavoritesService.getFavorites();
+    ).then((_) {
       if (!mounted) return;
       setState(() {
-        _favoriteSymbols = favs.toSet();
+        _gainers = StockService.mergeLatestSocketQuotes(_gainers);
+        _losers = StockService.mergeLatestSocketQuotes(_losers);
+        _favoriteSymbols = FavoritesService.favoritesNotifier.value;
       });
     });
   }
 
   @override
   void dispose() {
+    _socketSub?.cancel();
+    if (_favListener != null) {
+      FavoritesService.favoritesNotifier.removeListener(_favListener!);
+    }
     _tabController.dispose();
     super.dispose();
   }
@@ -375,7 +413,8 @@ class _StockListTabState extends State<_StockListTab>
         itemCount: widget.stocks.length,
         itemBuilder: (context, index) {
           final stock = widget.stocks[index];
-          final isFav = widget.favoriteSymbols.contains(stock.symbol);
+          final isFav =
+              widget.favoriteSymbols.any((fav) => stock.matchesSymbol(fav));
 
           return Padding(
             padding: const EdgeInsets.only(bottom: 12),

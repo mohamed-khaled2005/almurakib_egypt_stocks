@@ -1,3 +1,5 @@
+import '../utils/egx_symbol.dart';
+
 class PivotSet {
   final double? r4;
   final double? r3;
@@ -113,15 +115,20 @@ class StockPivotPointsModel {
     final resp = json['response'];
     Map<String, dynamic> itemMap = <String, dynamic>{};
 
-    if (resp is List && resp.isNotEmpty && resp.first is Map) {
-      itemMap = Map<String, dynamic>.from(resp.first as Map);
+    if (resp is List && resp.isNotEmpty) {
+      final preferred = EgxSymbol.pickPreferred(resp, symbol: symbol);
+      if (preferred != null) {
+        itemMap = preferred;
+      }
     } else if (resp is Map) {
-      if (resp.containsKey(symbol) && resp[symbol] is Map) {
-        itemMap = Map<String, dynamic>.from(resp[symbol] as Map);
-      } else if (resp.containsKey('pivots')) {
-        itemMap = Map<String, dynamic>.from(resp);
-      } else if (resp.values.isNotEmpty && resp.values.first is Map) {
-        itemMap = Map<String, dynamic>.from(resp.values.first as Map);
+      final responseMap = Map<String, dynamic>.from(resp);
+      final keyed = EgxSymbol.pickPreferredEntry(responseMap, symbol: symbol);
+      if (keyed != null) {
+        itemMap = keyed;
+      } else if (responseMap.containsKey('pivots')) {
+        itemMap = responseMap;
+      } else if (responseMap.isNotEmpty && responseMap.values.first is Map) {
+        itemMap = Map<String, dynamic>.from(responseMap.values.first as Map);
       }
     }
 
@@ -133,8 +140,9 @@ class StockPivotPointsModel {
 
     return StockPivotPointsModel(
       ticker: (itemMap['ticker'] ?? symbol).toString(),
-      period: (json['info'] is Map ? (json['info']['period'] ?? period) : period)
-          .toString(),
+      period:
+          (json['info'] is Map ? (json['info']['period'] ?? period) : period)
+              .toString(),
       signal: PivotSignal.fromJson(Map<String, dynamic>.from(rawSignal)),
       classic: PivotSet.fromJson(
         rawPivots['classic'] is Map

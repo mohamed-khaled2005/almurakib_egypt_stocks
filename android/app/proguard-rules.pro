@@ -28,11 +28,14 @@
 -keepclassmembers class com.facebook.login.** { *; }
 -dontwarn com.facebook.**
 
-# ---------------- Firebase & Google Play Services ----------------
+# ---------------- Firebase, Local Notifications & WorkManager ----------------
 -keep class com.google.firebase.** { *; }
 -dontwarn com.google.firebase.**
 -keep class com.google.android.gms.** { *; }
 -dontwarn com.google.android.gms.**
+-keep class com.dexterous.** { *; }
+-keep class androidx.work.** { *; }
+-keep class dev.fluttercommunity.workmanager.** { *; }
 
 # ---------------- Desugaring & Reflection ----------------
 -dontwarn java.lang.invoke.**

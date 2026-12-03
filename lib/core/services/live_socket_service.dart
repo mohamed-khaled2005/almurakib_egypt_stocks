@@ -6,6 +6,7 @@ import 'package:web_socket_channel/io.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../api/api_keys.dart';
+import '../utils/egx_symbol.dart';
 
 typedef LiveQuoteUpdate = LivePriceUpdate;
 
@@ -126,6 +127,7 @@ class LiveSocketService {
   bool _isAuthenticated = false;
   int _reconnectAttempts = 0;
   bool _stopped = false;
+  String? _activeAuthKey;
 
   final Set<String> _subscribedSymbols = <String>{};
   final Map<String, LivePriceUpdate> _latestPrices = <String, LivePriceUpdate>{};
@@ -139,19 +141,52 @@ class LiveSocketService {
   Stream<LivePriceUpdate> get priceStream => _priceStreamController.stream;
 
   Stream<LivePriceUpdate> streamFor(String symbol) {
-    final norm = _normalize(symbol);
-    final clean = _cleanSymbol(symbol);
-    return _priceStreamController.stream.where((u) {
-      final uNorm = _normalize(u.symbol);
-      final uClean = _cleanSymbol(u.symbol);
-      return uNorm == norm || uClean == clean;
-    });
+    return _priceStreamController.stream
+        .where((u) => EgxSymbol.matches(u.symbol, symbol));
   }
 
   LivePriceUpdate? getLatestPrice(String symbol) {
+    final exch = EgxSymbol.exchangeOf(symbol);
+    if (exch.isNotEmpty && exch != EgxSymbol.exchange) return null;
     final norm = _normalize(symbol);
     final clean = _cleanSymbol(symbol);
     return _latestPrices[norm] ?? _latestPrices[clean];
+  }
+
+  @visibleForTesting
+  void emitUpdateForTest(LivePriceUpdate update) {
+    _recordAndEmitUpdate(update);
+  }
+
+  @visibleForTesting
+  void setAuthenticatedForTest(bool value) {
+    _isAuthenticated = value;
+  }
+
+  @visibleForTesting
+  Set<String> get subscribedSymbolsForTest =>
+      Set<String>.unmodifiable(_subscribedSymbols);
+
+  @visibleForTesting
+  void resetForTest() {
+    stop();
+    _subscribedSymbols.clear();
+    _latestPrices.clear();
+    _activeAuthKey = null;
+    _reconnectAttempts = 0;
+  }
+
+  void reconnectWithUpdatedKey(String? nextKey) {
+    final trimmed = nextKey?.trim() ?? '';
+    if (trimmed.isEmpty) return;
+    ApiKeys.setLiveSocketKey(trimmed);
+    if (_stopped) return;
+    if ((_isConnected || _isAuthenticated) && _activeAuthKey != trimmed) {
+      stop();
+      init();
+    } else if (!_isConnected) {
+      connect();
+    }
   }
 
   void addPriceAlertListener(void Function(LivePriceUpdate) listener) {
@@ -199,12 +234,35 @@ class LiveSocketService {
   void _authenticate() {
     if (_channel == null) return;
     try {
+      final key = ApiKeys.liveSocketKey;
+      _activeAuthKey = key;
       final authMsg = jsonEncode({
         'type': 'auth',
-        'key': ApiKeys.liveSocketKey,
+        'key': key,
       });
       _channel?.sink.add(authMsg);
     } catch (_) {}
+  }
+
+  void _recordAndEmitUpdate(LivePriceUpdate update) {
+    if (update.symbol.isEmpty || update.price <= 0) return;
+    final exch = EgxSymbol.exchangeOf(update.symbol);
+    if (exch.isNotEmpty && exch != EgxSymbol.exchange) return;
+
+    final norm = _normalize(update.symbol);
+    final clean = _cleanSymbol(update.symbol);
+    if (norm.isEmpty || clean.isEmpty) return;
+
+    _latestPrices[norm] = update;
+    _latestPrices[clean] = update;
+    _priceStreamController.add(update);
+
+    for (final listener in List<void Function(LivePriceUpdate)>.from(
+        _priceAlertListeners)) {
+      try {
+        listener(update);
+      } catch (_) {}
+    }
   }
 
   void _onMessageReceived(dynamic rawMessage) {
@@ -224,20 +282,7 @@ class LiveSocketService {
 
         case 'price':
           final update = LivePriceUpdate.fromJson(decoded);
-          if (update.symbol.isNotEmpty) {
-            final norm = _normalize(update.symbol);
-            final clean = _cleanSymbol(update.symbol);
-
-            _latestPrices[norm] = update;
-            _latestPrices[clean] = update;
-            _priceStreamController.add(update);
-
-            for (final listener in _priceAlertListeners) {
-              try {
-                listener(update);
-              } catch (_) {}
-            }
-          }
+          _recordAndEmitUpdate(update);
           break;
 
         case 'subscribed':
@@ -303,6 +348,8 @@ class LiveSocketService {
   void subscribe(String symbol) {
     final norm = _normalize(symbol);
     if (norm.isEmpty) return;
+    final exch = EgxSymbol.exchangeOf(norm);
+    if (exch.isNotEmpty && exch != EgxSymbol.exchange) return;
 
     final wasEmpty = !_subscribedSymbols.contains(norm);
     _subscribedSymbols.add(norm);
@@ -322,6 +369,8 @@ class LiveSocketService {
     final toAdd = <String>[];
     for (final s in symbols) {
       final norm = _normalize(s);
+      final exch = EgxSymbol.exchangeOf(norm);
+      if (exch.isNotEmpty && exch != EgxSymbol.exchange) continue;
       if (norm.isNotEmpty && !_subscribedSymbols.contains(norm)) {
         _subscribedSymbols.add(norm);
         toAdd.add(norm);

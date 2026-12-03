@@ -2,7 +2,7 @@
   "meta": {
     "country": "egypt",
     "exchange": "EGX",
-    "total": 608,
+    "total": 606,
     "updated_at": "2026-10-20T19:29:55.821Z"
   },
   "stocks_by_id": {
@@ -45,14 +45,6 @@
     "TAMAYUZ": {
       "ar": "مؤشر تميز للمشروعات الصغيرة والمتوسطة",
       "en": "Tamayuz Index"
-    },
-    "EGX:SPX": {
-      "ar": "مؤشر سندات الشركات",
-      "en": "Corporate Bonds Index"
-    },
-    "SPX": {
-      "ar": "مؤشر سندات الشركات",
-      "en": "Corporate Bonds Index"
     },
     "EGX:AALR": {
       "ar": "العامة لاستصلاح الأراضي والتنمية والتعمير",

@@ -1,9 +1,11 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/models/market_index_model.dart';
 import '../core/models/stock_model.dart';
 import '../core/services/favorites_service.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/utils/formatters.dart';
 import '../widgets/triangle_arrow.dart';
@@ -48,6 +50,7 @@ class _StockSearchScreenState extends State<StockSearchScreen> {
   bool _loading = true;
   SearchFilterCategory _selectedCategory = SearchFilterCategory.all;
   String _currentQuery = '';
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
@@ -57,15 +60,27 @@ class _StockSearchScreenState extends State<StockSearchScreen> {
       _currentQuery = widget.initialQuery!;
     }
 
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadRecentSearches();
     _loadAllMarketData();
   }
 
   @override
   void dispose() {
+    _socketSub?.cancel();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted || _allStocks.isEmpty) return;
+    final nextStocks = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(nextStocks, _allStocks)) {
+      setState(() {
+        _allStocks = nextStocks;
+      });
+    }
   }
 
   // ==========================================

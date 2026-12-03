@@ -1,7 +1,9 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+import 'package:flutter/material.dart';
 
 import '../core/models/stock_model.dart';
 import '../core/services/favorites_service.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/utils/formatters.dart';
 import '../widgets/triangle_arrow.dart';
@@ -36,6 +38,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   final List<StockModel> _favoriteStocks = <StockModel>[];
   final List<StockModel> _suggestedStocks = <StockModel>[];
   VoidCallback? _favoritesListener;
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   bool _loading = true;
   String? _error;
@@ -48,26 +51,59 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       _loadFavorites(showLoading: false);
     };
     FavoritesService.favoritesNotifier.addListener(_favoritesListener!);
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadFavorites();
-    _loadSuggested();
   }
 
   @override
   void dispose() {
+    _socketSub?.cancel();
     if (_favoritesListener != null) {
       FavoritesService.favoritesNotifier.removeListener(_favoritesListener!);
     }
     super.dispose();
   }
 
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted) return;
+    final nextFavs =
+        StockService.mergeSocketUpdateIntoList(_favoriteStocks, update);
+    final nextSuggested =
+        StockService.mergeSocketUpdateIntoList(_suggestedStocks, update);
+    final favChanged = !identical(nextFavs, _favoriteStocks);
+    final suggestedChanged = !identical(nextSuggested, _suggestedStocks);
+    if (!favChanged && !suggestedChanged) return;
+
+    setState(() {
+      if (favChanged) {
+        _favoriteStocks
+          ..clear()
+          ..addAll(nextFavs);
+        if (_sortType == FavoriteSortType.gainers ||
+            _sortType == FavoriteSortType.losers) {
+          _applySort();
+        }
+      }
+      if (suggestedChanged) {
+        _suggestedStocks
+          ..clear()
+          ..addAll(nextSuggested);
+      }
+    });
+  }
+
   Future<void> _loadSuggested() async {
+    if (_suggestedStocks.isNotEmpty) return;
     try {
-      final list = await StockService.getStocksList(perPage: 10, page: 1);
+      final cached = StockService.cachedStocks;
+      final list = (cached != null && cached.isNotEmpty)
+          ? cached
+          : await StockService.getStocksList(perPage: 500, page: 1);
       if (list.isNotEmpty && mounted) {
         setState(() {
           _suggestedStocks
             ..clear()
-            ..addAll(list.take(3));
+            ..addAll(StockService.mergeLatestSocketQuotes(list.take(3).toList()));
         });
       }
     } catch (_) {
@@ -125,11 +161,21 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
           _loading = false;
           _error = null;
         });
+        await _loadSuggested();
         return;
       }
 
-      var stocks = await StockService.getBySymbols(favoriteSymbols);
-      stocks = await StockService.attachArabicNames(stocks);
+      List<StockModel> stocks;
+      final cachedResolved =
+          StockService.resolveCachedSymbols(favoriteSymbols);
+      if (!showLoading && cachedResolved.length == favoriteSymbols.length) {
+        stocks = cachedResolved;
+        LiveSocketService.instance.subscribeBatch(
+          stocks.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
+        );
+      } else {
+        stocks = await StockService.getBySymbols(favoriteSymbols);
+      }
 
       if (!mounted) return;
       setState(() {
@@ -258,14 +304,17 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
   Future<void> _toggleFavorite(StockModel stock) async {
     await FavoritesService.toggleFavorite(stock.symbol);
-    _loadFavorites(showLoading: false);
   }
 
   void _openStockDetail(StockModel stock) {
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => StockDetailScreen(stock: stock)),
-    ).then((_) => _loadFavorites(showLoading: false));
+    ).then((_) {
+      if (mounted) {
+        _loadFavorites(showLoading: false);
+      }
+    });
   }
 
 

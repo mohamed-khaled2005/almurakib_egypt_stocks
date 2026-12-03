@@ -1,3 +1,5 @@
+import '../utils/egx_symbol.dart';
+
 class CompanyProfileModel {
   final String ticker;
   final String symbol;
@@ -61,15 +63,23 @@ class CompanyProfileModel {
     final resp = json['response'];
     Map<String, dynamic> stockData = <String, dynamic>{};
 
-    if (resp is List && resp.isNotEmpty && resp.first is Map) {
-      stockData = Map<String, dynamic>.from(resp.first as Map);
+    if (resp is List && resp.isNotEmpty) {
+      final preferred = EgxSymbol.pickPreferred(resp, symbol: symbol);
+      if (preferred != null) {
+        stockData = preferred;
+      }
     } else if (resp is Map) {
-      if (resp.containsKey(symbol) && resp[symbol] is Map) {
-        stockData = Map<String, dynamic>.from(resp[symbol] as Map);
-      } else if (resp.containsKey('profile')) {
-        stockData = Map<String, dynamic>.from(resp);
-      } else if (resp.values.isNotEmpty && resp.values.first is Map) {
-        stockData = Map<String, dynamic>.from(resp.values.first as Map);
+      final responseMap = Map<String, dynamic>.from(resp);
+      final keyed = EgxSymbol.pickPreferredEntry(responseMap, symbol: symbol);
+      if (keyed != null) {
+        stockData = keyed;
+      } else if (responseMap.containsKey('profile') ||
+          responseMap.containsKey('ticker') ||
+          responseMap.containsKey('active')) {
+        stockData = responseMap;
+      } else if (responseMap.values.isNotEmpty &&
+          responseMap.values.first is Map) {
+        stockData = Map<String, dynamic>.from(responseMap.values.first as Map);
       }
     }
 

@@ -1,4 +1,6 @@
-﻿class FinancialMetricItem {
+import '../utils/egx_symbol.dart';
+
+class FinancialMetricItem {
   final String id;
   final String name;
   final String group;
@@ -83,26 +85,37 @@ class FinancialsData {
   static List<FinancialMetricItem> parseMetricsFromResponse(
     dynamic rawResponse, {
     String? subSection,
+    String? symbol,
   }) {
     final list = <FinancialMetricItem>[];
     if (rawResponse is! Map) return list;
 
     // Structure can be { "EGX:COMI": { "statistics" / "balance_sheet" / ... : { "fy": { ... } } } }
-    Map targetMap = rawResponse;
-    if (rawResponse.values.isNotEmpty && rawResponse.values.first is Map) {
-      final inner = rawResponse.values.first as Map;
-      if (subSection != null && inner[subSection] is Map) {
-        targetMap = inner[subSection] as Map;
-      } else {
-        targetMap = inner;
-      }
+    Map<String, dynamic> targetMap = Map<String, dynamic>.from(rawResponse);
+
+    final keyed = symbol == null
+        ? null
+        : EgxSymbol.pickPreferredEntry(targetMap, symbol: symbol);
+    if (keyed != null) {
+      targetMap = keyed;
+    } else if (symbol == null &&
+        rawResponse.values.isNotEmpty &&
+        rawResponse.values.first is Map) {
+      targetMap = Map<String, dynamic>.from(rawResponse.values.first as Map);
+    }
+
+    if (subSection != null && targetMap[subSection] is Map) {
+      targetMap = Map<String, dynamic>.from(targetMap[subSection] as Map);
+    } else if (targetMap.length == 1 && targetMap.values.first is Map) {
+      targetMap = Map<String, dynamic>.from(targetMap.values.first as Map);
     }
 
     final fy = targetMap['fy'] ?? targetMap;
     if (fy is Map) {
       fy.forEach((key, val) {
         if (val is Map) {
-          list.add(FinancialMetricItem.fromJson(Map<String, dynamic>.from(val)));
+          list.add(
+              FinancialMetricItem.fromJson(Map<String, dynamic>.from(val)));
         }
       });
     }

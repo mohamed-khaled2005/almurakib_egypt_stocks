@@ -6,11 +6,7 @@ import 'package:intl/intl.dart' hide TextDirection;
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../core/api/api_client.dart';
-import '../core/api/api_endpoints.dart';
-
 import '../core/models/company_profile_model.dart';
-import '../core/models/dividend_model.dart';
 import '../core/models/financial_data_model.dart';
 import '../core/models/market_index_model.dart';
 import '../core/models/stock_indicator_model.dart';
@@ -47,9 +43,9 @@ enum ChartPeriod {
 
 class _DetailTab {
   final String title;
-  final Widget child;
+  final WidgetBuilder builder;
 
-  const _DetailTab({required this.title, required this.child});
+  const _DetailTab({required this.title, required this.builder});
 }
 
 class _Candle {
@@ -82,9 +78,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     with TickerProviderStateMixin {
   StockModel? _stock;
   StockIndicatorModel? _indicators;
-  DividendData? _dividendData;
-  bool _loadingDividends = false;
-  bool _dividendsLoaded = false;
 
   FinancialsData? _financialsData;
   bool _loadingFinancials = false;
@@ -104,7 +97,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
 
   List<_Candle> _yearCandles = [];
   List<_Candle> _visibleCandles = [];
-  List<_Candle> _intraday24hCandles = [];
   List<FlSpot> _spots = [];
 
   _Candle? _lastCandle;
@@ -135,55 +127,8 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   static final Map<String, DateTime> _yearCacheAt = {};
   static const Duration _cacheTtl = Duration(hours: 6);
 
-  static final Map<String, List<_Candle>> _intraday24hCache = {};
-  static final Map<String, DateTime> _intraday24hCacheAt = {};
-  static const Duration _intradayCacheTtl = Duration(minutes: 10);
-
   int _calculateTabsCount() {
     return _getAvailableTabs(_safeStock, Colors.transparent).length;
-  }
-
-  bool get _hasIndicatorsData {
-    return _indicators != null && _indicators!.indicators.isNotEmpty;
-  }
-
-  bool get _hasPivotData {
-    final p = _pivotData;
-    if (p == null) return false;
-    return p.classic.pivot != null ||
-        p.classic.r1 != null ||
-        p.classic.s1 != null ||
-        p.fibonacci.pivot != null ||
-        p.camarilla.pivot != null;
-  }
-
-  bool get _hasProfileData {
-    final p = _companyProfile;
-    if (p == null) return false;
-    final hasDesc = p.description != null &&
-        p.description!.trim().isNotEmpty &&
-        p.description != 'لا يتوفر وصف مختصر للشركة حالياً.';
-    final hasCeo = p.ceo != null && p.ceo!.trim().isNotEmpty;
-    final hasWeb = p.website != null && p.website!.trim().isNotEmpty;
-    final hasEmp = p.employees != null && p.employees!.trim().isNotEmpty;
-    final hasSector = p.sector.trim().isNotEmpty && p.sector != 'سوق الأسهم المصرية';
-    return hasDesc || hasCeo || hasWeb || hasEmp || hasSector;
-  }
-
-  bool get _hasDividendsData {
-    final d = _dividendData;
-    if (d == null) return false;
-    return (d.currentYield != null && d.currentYield! > 0) ||
-        (d.payoutRatio != null && d.payoutRatio! > 0) ||
-        (d.dps != null && d.dps! > 0) ||
-        d.payouts.isNotEmpty ||
-        d.historyYield.isNotEmpty;
-  }
-
-  bool get _hasFinancialsData {
-    return _getFinancialSummaryRows().isNotEmpty ||
-        _getBalanceSheetRows().isNotEmpty ||
-        _getIncomeStatementRows().isNotEmpty;
   }
 
   void _handleTabChange() {
@@ -201,8 +146,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
         _loadPivotPoints();
       } else if (title == 'ملف الشركة' && !_profileLoaded && !_loadingProfile) {
         _loadCompanyProfile();
-      } else if (title == 'التوزيعات' && !_dividendsLoaded && !_loadingDividends) {
-        _loadDividends();
       } else if (title == 'البيانات المالية' && !_financialsLoaded && !_loadingFinancials) {
         _loadFinancials();
       }
@@ -225,64 +168,37 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     final list = <_DetailTab>[
       _DetailTab(
         title: 'عامة',
-        child: _buildOverviewTab(stock, changeColor),
+        builder: (_) => _buildOverviewTab(stock, changeColor),
       ),
       _DetailTab(
         title: 'الأداء',
-        child: StockPerformanceTab(stock: stock),
+        builder: (_) => StockPerformanceTab(stock: stock),
       ),
     ];
 
-    // Hide Technical Indicators if loaded and has no data
-    if (!_indicatorsLoaded || _hasIndicatorsData) {
-      list.add(
-        _DetailTab(
-          title: 'المؤشرات الفنية',
-          child: _buildIndicatorsTab(),
-        ),
-      );
-    }
-
-    // Hide Pivot Points if loaded and has no data
-    if (!_pivotsLoaded || _hasPivotData) {
-      list.add(
-        _DetailTab(
-          title: 'الدعم والمقاومة',
-          child: _buildPivotPointsTab(),
-        ),
-      );
-    }
+    // Lazy-loaded tabs remain visible and display clean empty states if a stock lacks data
+    list.addAll([
+      _DetailTab(
+        title: 'المؤشرات الفنية',
+        builder: (_) => _buildIndicatorsTab(),
+      ),
+      _DetailTab(
+        title: 'الدعم والمقاومة',
+        builder: (_) => _buildPivotPointsTab(),
+      ),
+    ]);
 
     if (!stock.isIndex) {
-      // Hide Company Profile if loaded and has no data
-      if (!_profileLoaded || _hasProfileData) {
-        list.add(
-          _DetailTab(
-            title: 'ملف الشركة',
-            child: _buildCompanyProfileTab(stock),
-          ),
-        );
-      }
-
-      // Hide Dividends tab completely if empty
-      if (_dividendsLoaded && _hasDividendsData) {
-        list.add(
-          _DetailTab(
-            title: 'التوزيعات',
-            child: _buildDividendsTab(),
-          ),
-        );
-      }
-
-      // Hide Financials tab completely if empty
-      if (_financialsLoaded && _hasFinancialsData) {
-        list.add(
-          _DetailTab(
-            title: 'البيانات المالية',
-            child: _buildFinancialsTab(),
-          ),
-        );
-      }
+      list.addAll([
+        _DetailTab(
+          title: 'ملف الشركة',
+          builder: (_) => _buildCompanyProfileTab(stock),
+        ),
+        _DetailTab(
+          title: 'البيانات المالية',
+          builder: (_) => _buildFinancialsTab(),
+        ),
+      ]);
     }
 
     return list;
@@ -293,7 +209,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     super.initState();
     _tabController = TabController(length: _calculateTabsCount(), vsync: this);
     _tabController.addListener(_handleTabChange);
-    _stock = widget.stock;
+    _stock = StockService.mergeLatestSocketQuote(widget.stock);
     _checkAccessAndLoad();
   }
 
@@ -333,18 +249,10 @@ class _StockDetailScreenState extends State<StockDetailScreen>
 
   void _loadProtectedContent() {
     _checkFavorite();
+    // Minimal entry requests: fresh stock data (uses 30s cache if passed fresh) + 1 unified history call
     _loadStockFresh();
     _loadYearHistoryOnce();
-    _loadIntraday24hSparkline();
     _subscribeLiveSocket();
-    // Preload all tabs so empty tabs are discovered and hidden cleanly
-    _loadIndicators();
-    _loadPivotPoints();
-    if (!widget.stock.isIndex) {
-      _loadCompanyProfile();
-      _loadDividends();
-      _loadFinancials();
-    }
   }
 
   Future<void> _loadPivotPoints({bool forceRefresh = false}) async {
@@ -355,6 +263,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
         symbol: widget.stock.symbol,
         period: _pivotPeriod,
         isIndex: _safeStock.isIndex,
+        forceRefresh: forceRefresh,
       );
       if (mounted) {
         setState(() {
@@ -381,6 +290,8 @@ class _StockDetailScreenState extends State<StockDetailScreen>
       final res = await StockService.getCompanyProfile(
         widget.stock.symbol,
         nameAr: _safeStock.displayName,
+        seedStock: _safeStock,
+        forceRefresh: forceRefresh,
       );
       if (mounted) {
         setState(() {
@@ -403,43 +314,16 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     }
   }
 
-  Future<void> _loadIntraday24hSparkline({bool forceRefresh = false}) async {
-    final sym = widget.stock.symbol;
-    if (!forceRefresh) {
-      final cached = _intraday24hCache[sym];
-      final at = _intraday24hCacheAt[sym];
-      if (cached != null &&
-          at != null &&
-          DateTime.now().difference(at) < _intradayCacheTtl &&
-          cached.length >= 2) {
-        if (mounted) {
-          setState(() => _intraday24hCandles = cached);
-        }
-        return;
-      }
-    }
-
-    try {
-      final endpoint = ApiEndpoints.history(
-        symbol: sym,
-        period: '1h',
-        length: 24,
-        isIndex: _safeStock.isIndex,
-      );
-      final resp = await ApiClient.get(endpoint);
-      final candles = _extractCandles(resp);
-      if (candles.length >= 2 && mounted) {
-        _intraday24hCache[sym] = candles;
-        _intraday24hCacheAt[sym] = DateTime.now();
-        setState(() => _intraday24hCandles = candles);
-      }
-    } catch (_) {}
-  }
-
   void _subscribeLiveSocket() {
     if (!widget.stock.canUseWebSocket) return;
 
     final sym = widget.stock.symbol;
+    final seeded = StockService.mergeLatestSocketQuote(_stock ?? widget.stock);
+    if (mounted && !identical(seeded, _stock)) {
+      setState(() {
+        _stock = seeded;
+      });
+    }
     LiveSocketService.instance.subscribe(sym);
     _livePriceSubscription =
         LiveSocketService.instance.streamFor(sym).listen((update) {
@@ -450,34 +334,14 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     });
   }
 
-  Future<void> _loadDividends({bool forceRefresh = false}) async {
-    if ((_loadingDividends || _dividendsLoaded) && !forceRefresh) return;
-    setState(() => _loadingDividends = true);
-    try {
-      final res = await StockService.getDividends(widget.stock.symbol);
-      if (mounted) {
-        setState(() {
-          _dividendData = res;
-          _dividendsLoaded = true;
-          _loadingDividends = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() {
-          _dividendData = null;
-          _dividendsLoaded = true;
-          _loadingDividends = false;
-        });
-      }
-    }
-  }
-
   Future<void> _loadFinancials({bool forceRefresh = false}) async {
     if ((_loadingFinancials || _financialsLoaded) && !forceRefresh) return;
     setState(() => _loadingFinancials = true);
     try {
-      final res = await StockService.getFinancials(widget.stock.symbol);
+      final res = await StockService.getFinancials(
+        widget.stock.symbol,
+        forceRefresh: forceRefresh,
+      );
       if (mounted) {
         setState(() {
           _financialsData = res;
@@ -509,12 +373,14 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     if (mounted) setState(() => _isFavorite = isFav);
   }
 
-  Future<void> _loadStockFresh() async {
+  Future<void> _loadStockFresh({bool forceRefresh = false}) async {
     if (widget.stock.isIndex) {
       try {
-        final indices = await StockService.getMarketIndices(forceRefresh: true);
+        final indices =
+            await StockService.getMarketIndices(forceRefresh: forceRefresh);
         final matched = indices.firstWhere(
-          (m) => TranslationService.matchIndexSymbols(m.ticker, widget.stock.symbol),
+          (m) => TranslationService.matchIndexSymbols(
+              m.ticker, widget.stock.symbol),
           orElse: () => indices.firstWhere(
             (m) => m.displayTicker == widget.stock.displaySymbol,
             orElse: () => MarketIndexModel(
@@ -540,7 +406,11 @@ class _StockDetailScreenState extends State<StockDetailScreen>
       return;
     }
     try {
-      var fresh = await StockService.getStockDetail(widget.stock.symbol);
+      var fresh = await StockService.getStockDetail(
+        widget.stock.symbol,
+        seed: widget.stock,
+        forceRefresh: forceRefresh,
+      );
       if ((fresh.selfLogo == null || fresh.selfLogo!.trim().isEmpty) &&
           widget.stock.selfLogo != null &&
           widget.stock.selfLogo!.trim().isNotEmpty) {
@@ -561,6 +431,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
       final res = await StockService.getIndicators(
         widget.stock.symbol,
         isIndex: _safeStock.isIndex,
+        forceRefresh: forceRefresh,
       );
       if (mounted) {
         setState(() {
@@ -601,12 +472,13 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     });
 
     try {
-      final endpoint = ApiEndpoints.history(
+      final resp = await StockService.getHistory(
         symbol: sym,
-        period: '1y',
+        period: '1d',
+        length: 300,
         isIndex: _safeStock.isIndex,
+        forceRefresh: forceRefresh,
       );
-      final resp = await ApiClient.get(endpoint);
       final candles = _extractCandles(resp);
 
       if (candles.length >= 2) {
@@ -775,15 +647,13 @@ class _StockDetailScreenState extends State<StockDetailScreen>
             MarketStatusHeader(
               compact: true,
               onRefresh: () {
-                _loadStockFresh();
-                _loadIndicators(forceRefresh: true);
+                _loadStockFresh(forceRefresh: true);
                 _loadYearHistoryOnce(forceRefresh: true);
-                _loadIntraday24hSparkline(forceRefresh: true);
-                _loadPivotPoints(forceRefresh: true);
+                if (_indicatorsLoaded) _loadIndicators(forceRefresh: true);
+                if (_pivotsLoaded) _loadPivotPoints(forceRefresh: true);
                 if (!stock.isIndex) {
-                  _loadCompanyProfile(forceRefresh: true);
-                  _loadDividends(forceRefresh: true);
-                  _loadFinancials(forceRefresh: true);
+                  if (_profileLoaded) _loadCompanyProfile(forceRefresh: true);
+                  if (_financialsLoaded) _loadFinancials(forceRefresh: true);
                 }
               },
             ),
@@ -803,7 +673,8 @@ class _StockDetailScreenState extends State<StockDetailScreen>
                 physics: _lockParentGestures
                     ? const NeverScrollableScrollPhysics()
                     : const BouncingScrollPhysics(),
-                children: availableTabs.map((t) => t.child).toList(),
+                children:
+                    availableTabs.map((t) => Builder(builder: t.builder)).toList(),
               ),
             ),
           ],
@@ -1047,11 +918,14 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     );
   }
 
-  /// Top mini sparkline ALWAYS reflects the last 24 hours (1h candles),
-  /// independent of the lower chart's selected timeframe.
+  /// Top mini sparkline derives from recent tail points of the single history response
+  /// to eliminate redundant second history requests.
   List<double> _getSparklineData(StockModel stock) {
-    if (_intraday24hCandles.length >= 2) {
-      return _intraday24hCandles.map((c) => c.close).toList();
+    if (_yearCandles.length >= 2) {
+      final tail = _yearCandles.length > 24
+          ? _yearCandles.sublist(_yearCandles.length - 24)
+          : _yearCandles;
+      return tail.map((c) => c.close).toList();
     }
     final isGain = stock.isGain;
     final p = stock.price;
@@ -1936,9 +1810,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   // ==========================================
 
   Widget _buildIndicatorsTab() {
-    if (!_indicatorsLoaded && !_loadingIndicators) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadIndicators());
-    }
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 40),
       physics: const BouncingScrollPhysics(),
@@ -1967,208 +1838,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   }
 
   // ==========================================
-  // TAB 4: التوزيعات
-  // ==========================================
-
-  Widget _buildDividendsTab() {
-    if (!_dividendsLoaded && !_loadingDividends) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadDividends());
-    }
-    if (_loadingDividends || !_dividendsLoaded) {
-      return const Center(
-        child: CircularProgressIndicator(color: Color(0xFFC1121F)),
-      );
-    }
-
-    final data = _dividendData;
-    if (data == null) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Text(
-            'لا توجد توزيعات أرباح مسجلة لهذه الشركة',
-            style: TextStyle(
-              fontFamily: 'Tajawal',
-              fontSize: 14,
-              color: Color(0xFF64748B),
-            ),
-          ),
-        ),
-      );
-    }
-
-    final hasYield = data.currentYield != null && data.currentYield! > 0;
-    final hasRatio = data.payoutRatio != null && data.payoutRatio! > 0;
-    final hasDps = data.dps != null && data.dps! > 0;
-    final hasMetrics = hasYield || hasRatio || hasDps;
-    final hasPayouts = data.payouts.isNotEmpty;
-
-    if (!hasMetrics && !hasPayouts) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Text(
-            'لا توجد توزيعات أرباح مسجلة لهذه الشركة',
-            style: TextStyle(
-              fontFamily: 'Tajawal',
-              fontSize: 14,
-              color: Color(0xFF64748B),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 40),
-      physics: const BouncingScrollPhysics(),
-      children: [
-        // 1. ملخص التوزيعات (يظهر فقط في حال توفرت مؤشرات التوزيع)
-        if (hasMetrics) ...[
-          const Align(
-            alignment: Alignment.centerRight,
-            child: Text(
-              'ملخص التوزيعات',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontSize: 16,
-                fontWeight: FontWeight.w900,
-                color: Color(0xFF111827),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          Row(
-            textDirection: TextDirection.rtl,
-            children: [
-              if (hasYield)
-                Expanded(
-                  child: _buildDividendMetricBox(
-                    title: 'عائد التوزيع',
-                    value: '${data.currentYield!.toStringAsFixed(2)}%',
-                  ),
-                ),
-              if (hasRatio) ...[
-                if (hasYield) const SizedBox(width: 8),
-                Expanded(
-                  child: _buildDividendMetricBox(
-                    title: 'نسبة التوزيع',
-                    value: '${data.payoutRatio!.toStringAsFixed(1)}%',
-                  ),
-                ),
-              ],
-              if (hasDps) ...[
-                if (hasYield || hasRatio) const SizedBox(width: 8),
-                Expanded(
-                  child: _buildDividendMetricBox(
-                    title: 'حصة السهم (DPS)',
-                    value: '${data.dps!.toStringAsFixed(2)} ج.م',
-                  ),
-                ),
-              ],
-            ],
-          ),
-          if (hasPayouts) const SizedBox(height: 24),
-        ],
-
-        // 2. سجل التوزيعات التاريخية و النقدية (يظهر فقط إذا كانت هناك دفعات مسجلة)
-        if (hasPayouts) ...[
-          const Align(
-            alignment: Alignment.centerRight,
-            child: Text(
-              'سجل التوزيعات التاريخية و النقدية',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontSize: 16,
-                fontWeight: FontWeight.w900,
-                color: Color(0xFF111827),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          _buildPayoutsTable(data.payouts),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildDividendMetricBox({required String title, required String value}) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 10),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFE5E7EB)),
-      ),
-      child: Column(
-        children: [
-          Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontFamily: 'Tajawal',
-              fontSize: 11.5,
-              fontWeight: FontWeight.w600,
-              color: Color(0xFF64748B),
-            ),
-          ),
-          const SizedBox(height: 6),
-          Text(
-            value,
-            style: const TextStyle(
-              fontFamily: 'Tajawal',
-              fontSize: 14.5,
-              fontWeight: FontWeight.w900,
-              color: Color(0xFF111827),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildPayoutsTable(List<DividendPayoutItem> payouts) {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE5E7EB)),
-      ),
-      child: Column(
-        children: payouts.map((p) {
-          final isLast = payouts.indexOf(p) == payouts.length - 1;
-          final dateStr = p.paymentDate != null ? DateFormat('yyyy/MM/dd').format(p.paymentDate!) : '-';
-
-          return Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  textDirection: TextDirection.rtl,
-                  children: [
-                    Text(
-                      dateStr,
-                      style: const TextStyle(fontFamily: 'Tajawal', fontSize: 13, color: Color(0xFF111827)),
-                    ),
-                    Text(
-                      '${p.amount.toStringAsFixed(2)} ج.م',
-                      style: const TextStyle(fontFamily: 'Tajawal', fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF16A34A)),
-                    ),
-                  ],
-                ),
-              ),
-              if (!isLast) const Divider(height: 1, thickness: 1, color: Color(0xFFF1F5F9)),
-            ],
-          );
-        }).toList(),
-      ),
-    );
-  }
-
-  // ==========================================
   // TAB: الدعم والمقاومة (Pivot Points)
   // ==========================================
 
@@ -2188,9 +1857,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   ];
 
   Widget _buildPivotPointsTab() {
-    if (!_pivotsLoaded && !_loadingPivots) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadPivotPoints());
-    }
     if (_loadingPivots && _pivotData == null) {
       return const Center(
         child: CircularProgressIndicator(color: Color(0xFFC1121F)),
@@ -2651,7 +2317,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   }
 
   // ==========================================
-  // TAB: ملف الشركة (Company Profile - get_profile)
+  // TAB: ملف الشركة (Company Profile - merged latest/advance profile)
   // ==========================================
 
   Future<void> _openExternalUrl(String url) async {
@@ -2662,9 +2328,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   }
 
   Widget _buildCompanyProfileTab(StockModel stock) {
-    if (!_profileLoaded && !_loadingProfile) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadCompanyProfile());
-    }
     if (_loadingProfile && _companyProfile == null) {
       return const Center(
         child: CircularProgressIndicator(color: Color(0xFFC1121F)),
@@ -2943,9 +2606,6 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   }
 
   Widget _buildFinancialsTab() {
-    if (!_financialsLoaded && !_loadingFinancials) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadFinancials());
-    }
     if (_loadingFinancials || !_financialsLoaded) {
       return const Center(
         child: CircularProgressIndicator(color: Color(0xFFC1121F)),

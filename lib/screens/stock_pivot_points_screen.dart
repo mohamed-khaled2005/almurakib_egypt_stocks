@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/models/stock_model.dart';
 import '../core/models/stock_pivot_points_model.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../widgets/ad_banner_card.dart';
 import '../widgets/stock_logo_widget.dart';
@@ -24,6 +26,7 @@ class _StockPivotPointsScreenState extends State<StockPivotPointsScreen> {
   String _selectedMethod = 'classic';
   bool _loadingPivots = false;
   StockPivotPointsModel? _pivotData;
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   final List<Map<String, String>> _periods = const [
     {'key': '1h', 'label': 'ساعي'},
@@ -43,8 +46,39 @@ class _StockPivotPointsScreenState extends State<StockPivotPointsScreen> {
   @override
   void initState() {
     super.initState();
-    _selectedStock = widget.initialStock;
+    _selectedStock = widget.initialStock != null
+        ? StockService.mergeLatestSocketQuote(widget.initialStock!)
+        : null;
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _initData();
+  }
+
+  @override
+  void dispose() {
+    _socketSub?.cancel();
+    super.dispose();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted) return;
+    bool changed = false;
+    final nextAll = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(nextAll, _allStocks)) {
+      _allStocks = nextAll;
+      changed = true;
+    }
+    var nextSelected = _selectedStock;
+    if (nextSelected != null &&
+        nextSelected.canUseWebSocket &&
+        nextSelected.matchesSymbol(update.symbol)) {
+      nextSelected = nextSelected.applyLiveUpdate(update);
+      changed = true;
+    }
+    if (changed) {
+      setState(() {
+        _selectedStock = nextSelected;
+      });
+    }
   }
 
   Future<void> _initData() async {

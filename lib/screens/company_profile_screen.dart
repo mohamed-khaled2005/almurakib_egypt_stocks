@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/models/company_profile_model.dart';
 import '../core/models/stock_model.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../widgets/ad_banner_card.dart';
 import '../widgets/stock_logo_widget.dart';
@@ -23,12 +25,44 @@ class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
 
   bool _loadingProfile = false;
   CompanyProfileModel? _profile;
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
     super.initState();
-    _selectedStock = widget.initialStock;
+    _selectedStock = widget.initialStock != null
+        ? StockService.mergeLatestSocketQuote(widget.initialStock!)
+        : null;
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _initData();
+  }
+
+  @override
+  void dispose() {
+    _socketSub?.cancel();
+    super.dispose();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted) return;
+    bool changed = false;
+    final nextAll = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(nextAll, _allStocks)) {
+      _allStocks = nextAll;
+      changed = true;
+    }
+    var nextSelected = _selectedStock;
+    if (nextSelected != null &&
+        nextSelected.canUseWebSocket &&
+        nextSelected.matchesSymbol(update.symbol)) {
+      nextSelected = nextSelected.applyLiveUpdate(update);
+      changed = true;
+    }
+    if (changed) {
+      setState(() {
+        _selectedStock = nextSelected;
+      });
+    }
   }
 
   Future<void> _initData() async {
@@ -67,6 +101,7 @@ class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
       final profile = await StockService.getCompanyProfile(
         _selectedStock!.symbol,
         nameAr: _selectedStock!.displayName,
+        seedStock: _selectedStock,
       );
       if (mounted) {
         setState(() {
@@ -601,10 +636,26 @@ class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
   }
 
   Widget _buildMarketSnapshotCard(CompanyProfileModel profile) {
-    final price = profile.currentPrice ?? _selectedStock?.price ?? 0.0;
-    final change = profile.change ?? _selectedStock?.change ?? 0.0;
-    final changePercent =
-        profile.changePercent ?? _selectedStock?.changePercent ?? 0.0;
+    final useLiveStock =
+        _selectedStock != null && _selectedStock!.canUseWebSocket;
+    final price = (useLiveStock && _selectedStock!.price > 0)
+        ? _selectedStock!.price
+        : (profile.currentPrice ?? _selectedStock?.price ?? 0.0);
+    final change = (useLiveStock && _selectedStock!.price > 0)
+        ? _selectedStock!.change
+        : (profile.change ?? _selectedStock?.change ?? 0.0);
+    final changePercent = (useLiveStock && _selectedStock!.price > 0)
+        ? _selectedStock!.changePercent
+        : (profile.changePercent ?? _selectedStock?.changePercent ?? 0.0);
+    final liveOpen = (useLiveStock ? _selectedStock?.open : null) ??
+        profile.open ??
+        _selectedStock?.open;
+    final liveHigh = (useLiveStock ? _selectedStock?.high : null) ??
+        profile.high ??
+        _selectedStock?.high;
+    final liveLow = (useLiveStock ? _selectedStock?.low : null) ??
+        profile.low ??
+        _selectedStock?.low;
     final isGain = change >= 0;
     final changeColor =
         isGain ? const Color(0xFF16A34A) : const Color(0xFFDC2626);
@@ -711,27 +762,21 @@ class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
             children: [
               _buildMetricCell(
                 label: 'الافتتاح',
-                value: profile.open != null
-                    ? '${profile.open!.toStringAsFixed(2)} ج.م'
-                    : (_selectedStock?.open != null
-                        ? '${_selectedStock!.open!.toStringAsFixed(2)} ج.م'
-                        : '-'),
+                value: liveOpen != null
+                    ? '${liveOpen.toStringAsFixed(2)} ج.م'
+                    : '-',
               ),
               _buildMetricCell(
                 label: 'أعلى سعر',
-                value: profile.high != null
-                    ? '${profile.high!.toStringAsFixed(2)} ج.م'
-                    : (_selectedStock?.high != null
-                        ? '${_selectedStock!.high!.toStringAsFixed(2)} ج.م'
-                        : '-'),
+                value: liveHigh != null
+                    ? '${liveHigh.toStringAsFixed(2)} ج.م'
+                    : '-',
               ),
               _buildMetricCell(
                 label: 'أدنى سعر',
-                value: profile.low != null
-                    ? '${profile.low!.toStringAsFixed(2)} ج.م'
-                    : (_selectedStock?.low != null
-                        ? '${_selectedStock!.low!.toStringAsFixed(2)} ج.م'
-                        : '-'),
+                value: liveLow != null
+                    ? '${liveLow.toStringAsFixed(2)} ج.م'
+                    : '-',
               ),
             ],
           ),

@@ -88,7 +88,7 @@ class _AppShellScreenState extends State<AppShellScreen> {
 
     FavoritesService.init();
     NotificationsScreen.syncUnreadCountFromStorage();
-    TranslationService.getTranslations(forceRefresh: true);
+    TranslationService.getTranslations();
     LiveSocketService.instance.init();
     PriceAlertsService.instance.init();
     AppLifecycleSignals.resumeTick.addListener(_onResumeSignal);
@@ -180,20 +180,28 @@ class _AppShellScreenState extends State<AppShellScreen> {
     return const SizedBox.shrink();
   }
 
+  DateTime? _lastResumeRefreshAt;
+
   void _onResumeSignal() {
     if (!mounted || _refreshing) return;
-    _onRefresh(showSnackBar: false);
+    final now = DateTime.now();
+    if (_lastResumeRefreshAt != null &&
+        now.difference(_lastResumeRefreshAt!) < const Duration(seconds: 45)) {
+      return;
+    }
+    _lastResumeRefreshAt = now;
+    _onRefresh(showSnackBar: false, force: false);
   }
 
-  Future<void> _onRefresh({bool showSnackBar = true}) async {
+  Future<void> _onRefresh({bool showSnackBar = true, bool force = true}) async {
     if (_refreshing) return;
 
     setState(() => _refreshing = true);
 
     try {
       await Future.wait<void>(<Future<void>>[
-        TranslationService.getTranslations(forceRefresh: true),
-        context.read<AppManagerProvider>().refreshManagedContent(force: true),
+        TranslationService.getTranslations(forceRefresh: force),
+        context.read<AppManagerProvider>().refreshManagedContent(force: force),
       ]);
       await Future<void>.delayed(const Duration(milliseconds: 300));
 

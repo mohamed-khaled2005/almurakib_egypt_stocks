@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../api/api_client.dart';
 import '../api/api_endpoints.dart';
 import '../api/api_keys.dart';
@@ -6,19 +8,27 @@ import '../models/stock_model.dart';
 import '../models/tasi_index_model.dart';
 import '../models/stock_indicator_model.dart';
 import '../models/stock_performance_model.dart';
-import '../models/dividend_model.dart';
 import '../models/stock_forecast_model.dart';
 import '../models/financial_data_model.dart';
 import '../models/market_status_model.dart';
 import '../models/currency_conversion_model.dart';
 import '../models/stock_pivot_points_model.dart';
 import '../models/company_profile_model.dart';
+import '../utils/egx_symbol.dart';
 import 'translation_service.dart';
 import 'last_update_service.dart';
 import 'live_socket_service.dart';
 
+class _CachedItem<T> {
+  final T value;
+  final DateTime fetchedAt;
+
+  const _CachedItem(this.value, this.fetchedAt);
+}
+
 class StockService {
   static List<MarketIndexModel>? _marketIndicesCache;
+  static DateTime? _lastIndicesCacheFetch;
   static Future<List<MarketIndexModel>>? _marketIndicesInFlight;
   static MarketStatusModel? _cachedMarketStatus;
   static DateTime? _lastMarketStatusFetch;
@@ -27,11 +37,155 @@ class StockService {
   static List<StockModel>? _stocksCache;
   static DateTime? _lastStocksCacheFetch;
   static int _stocksCacheCatalogVersion = -1;
+  static Future<List<StockModel>>? _stocksInFlight;
+
+  // Cached funds/REITs list
+  static List<StockModel>? _fundsCache;
+  static DateTime? _lastFundsCacheFetch;
+  static Future<List<StockModel>>? _fundsInFlight;
+
+  // Per-symbol short/medium caches & in-flight deduplication
+  static final Map<String, _CachedItem<StockModel>> _stockDetailCache = {};
+  static final Map<String, Future<StockModel>> _detailInFlight = {};
+  static final Map<String, _CachedItem<CompanyProfileModel>> _companyProfileCache =
+      {};
+  static final Map<String, _CachedItem<FinancialsData>> _financialsCache = {};
+  static final Map<String, Future<FinancialsData>> _financialsInFlight = {};
+
+  static const Duration _stocksCacheTtl = Duration(seconds: 45);
+  static const Duration _indicesCacheTtl = Duration(seconds: 30);
+  static const Duration _detailCacheTtl = Duration(seconds: 30);
+  static const Duration _forceRefreshMinGap = Duration(seconds: 5);
+
+  static bool get hasFreshStocksCache =>
+      _stocksCache != null &&
+      _stocksCache!.isNotEmpty &&
+      _lastStocksCacheFetch != null &&
+      DateTime.now().difference(_lastStocksCacheFetch!) < _stocksCacheTtl;
+
+  static List<StockModel>? get cachedStocks => _stocksCache == null
+      ? null
+      : mergeLatestSocketQuotes(_stocksCache!);
+
+  static StreamSubscription<LivePriceUpdate>? _socketCacheSubscription;
+
+  static void ensureSocketCacheBinding() {
+    _socketCacheSubscription ??=
+        LiveSocketService.instance.priceStream.listen(_applyLiveUpdateToCaches);
+  }
+
+  static void _applyLiveUpdateToCaches(LivePriceUpdate update) {
+    if (update.price <= 0 || update.symbol.isEmpty) return;
+
+    if (_stocksCache != null && _stocksCache!.isNotEmpty) {
+      for (int i = 0; i < _stocksCache!.length; i++) {
+        final item = _stocksCache![i];
+        if (item.canUseWebSocket && item.matchesSymbol(update.symbol)) {
+          _stocksCache![i] = item.applyLiveUpdate(update);
+        }
+      }
+    }
+
+    for (final entry in _stockDetailCache.entries.toList()) {
+      final cachedStock = entry.value.value;
+      if (cachedStock.canUseWebSocket &&
+          cachedStock.matchesSymbol(update.symbol)) {
+        final updated = cachedStock.applyLiveUpdate(update);
+        _stockDetailCache[entry.key] =
+            _CachedItem<StockModel>(updated, DateTime.now());
+      }
+    }
+  }
+
+  static StockModel mergeLatestSocketQuote(StockModel stock) {
+    if (!stock.canUseWebSocket) return stock;
+    final live = LiveSocketService.instance.getLatestPrice(stock.symbol) ??
+        LiveSocketService.instance.getLatestPrice(stock.id);
+    return live != null ? stock.applyLiveUpdate(live) : stock;
+  }
+
+  static List<StockModel> mergeLatestSocketQuotes(List<StockModel> stocks) {
+    return stocks.map(mergeLatestSocketQuote).toList();
+  }
+
+  static List<StockModel> mergeSocketUpdateIntoList(
+    List<StockModel> stocks,
+    LivePriceUpdate update,
+  ) {
+    if (update.price <= 0 || stocks.isEmpty) return stocks;
+    bool changed = false;
+    final next = List<StockModel>.from(stocks);
+    for (int i = 0; i < next.length; i++) {
+      final item = next[i];
+      if (item.canUseWebSocket && item.matchesSymbol(update.symbol)) {
+        next[i] = item.applyLiveUpdate(update);
+        changed = true;
+      }
+    }
+    return changed ? next : stocks;
+  }
+
+  static StockModel? _findCachedSymbol(String rawSymbol) {
+    final canonical = EgxSymbol.qualify(rawSymbol);
+    if (canonical.isNotEmpty) {
+      final detailCached = _stockDetailCache[canonical]?.value;
+      if (detailCached != null && detailCached.price > 0) {
+        return detailCached;
+      }
+    }
+    if (_stocksCache != null) {
+      for (final item in _stocksCache!) {
+        if (item.matchesSymbol(rawSymbol) && item.price > 0) {
+          return item;
+        }
+      }
+    }
+    if (_fundsCache != null) {
+      for (final item in _fundsCache!) {
+        if (item.matchesSymbol(rawSymbol) && item.price > 0) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
+  static List<StockModel> resolveCachedSymbols(List<String> symbols) {
+    if (symbols.isEmpty) return const <StockModel>[];
+    ensureSocketCacheBinding();
+    final resolved = <StockModel>[];
+    for (final sym in symbols) {
+      final found = _findCachedSymbol(sym);
+      if (found != null) {
+        resolved.add(mergeLatestSocketQuote(found));
+      }
+    }
+    return resolved;
+  }
 
   static void clearStocksCache() {
     _stocksCache = null;
     _lastStocksCacheFetch = null;
     _stocksCacheCatalogVersion = -1;
+  }
+
+  static void resetAllCachesForTest() {
+    _socketCacheSubscription?.cancel();
+    _socketCacheSubscription = null;
+    clearIndicesCache();
+    clearStocksCache();
+    _marketIndicesInFlight = null;
+    _cachedMarketStatus = null;
+    _lastMarketStatusFetch = null;
+    _stocksInFlight = null;
+    _fundsCache = null;
+    _lastFundsCacheFetch = null;
+    _fundsInFlight = null;
+    _stockDetailCache.clear();
+    _detailInFlight.clear();
+    _companyProfileCache.clear();
+    _financialsCache.clear();
+    _financialsInFlight.clear();
   }
 
   static Future<TasiIndexModel> getTasiIndex() async {
@@ -56,48 +210,79 @@ class StockService {
 
   static void clearIndicesCache() {
     _marketIndicesCache = null;
+    _lastIndicesCacheFetch = null;
   }
 
   static Future<List<MarketIndexModel>> getMarketIndices({
     bool forceRefresh = false,
   }) async {
-    if (forceRefresh) {
-      _marketIndicesCache = null;
-    }
-
-    if (!forceRefresh && _marketIndicesCache != null) {
+    final now = DateTime.now();
+    if (!forceRefresh &&
+        _marketIndicesCache != null &&
+        _lastIndicesCacheFetch != null &&
+        now.difference(_lastIndicesCacheFetch!) < _indicesCacheTtl) {
       return _marketIndicesCache!;
     }
 
-    if (!forceRefresh && _marketIndicesInFlight != null) {
+    if (forceRefresh &&
+        _marketIndicesCache != null &&
+        _lastIndicesCacheFetch != null &&
+        now.difference(_lastIndicesCacheFetch!) < _forceRefreshMinGap) {
+      return _marketIndicesCache!;
+    }
+
+    if (_marketIndicesInFlight != null) {
       return _marketIndicesInFlight!;
     }
 
-    _marketIndicesInFlight = _loadMarketIndices();
+    final future = _loadMarketIndices(forceRefresh: forceRefresh);
+    _marketIndicesInFlight = future;
     try {
-      final indices = await _marketIndicesInFlight!;
-      _marketIndicesCache = indices;
+      final indices = await future;
+      if (indices.isNotEmpty) {
+        _marketIndicesCache = indices;
+        _lastIndicesCacheFetch = DateTime.now();
+      }
       return indices;
+    } catch (_) {
+      if (_marketIndicesCache != null && _marketIndicesCache!.isNotEmpty) {
+        return _marketIndicesCache!;
+      }
+      rethrow;
     } finally {
-      _marketIndicesInFlight = null;
+      if (identical(_marketIndicesInFlight, future)) {
+        _marketIndicesInFlight = null;
+      }
     }
   }
 
-  static Future<List<MarketIndexModel>> _loadMarketIndices() async {
+  static Future<List<MarketIndexModel>> _loadMarketIndices({
+    bool forceRefresh = false,
+  }) async {
     // 1. Ensure latest translations and managed indices are loaded from Manager
     await TranslationService.getTranslations();
 
-    // 2. Fetch live quotes from API Gateway
+    // 2. Fetch live EGX index quotes from API Gateway
     final liveByNormalizedKey = <String, MarketIndexModel>{};
     try {
       final latestData = await ApiClient.get(
         ApiEndpoints.indicesLatest(exchange: ApiKeys.egyptExchange),
+        forceRefresh: forceRefresh,
       );
       LastUpdateService.updateFromApi(latestData);
 
       final latestResponse = latestData['response'];
       if (latestResponse is List) {
         for (final entry in latestResponse.whereType<Map>()) {
+          final rawExchange = (entry['exchange'] ?? '').toString();
+          final rawTicker =
+              (entry['ticker'] ?? entry['symbol'] ?? '').toString();
+          if (!EgxSymbol.isEgxIndex(rawTicker, exchangeHeader: rawExchange)) {
+            continue;
+          }
+          if (TranslationService.isBlocked(rawTicker)) {
+            continue;
+          }
           final m = MarketIndexModel.fromJson(Map<String, dynamic>.from(entry));
           final key = TranslationService.normalizeIndexKey(m.ticker);
           if (key.isNotEmpty) {
@@ -109,16 +294,20 @@ class StockService {
       // Proceed gracefully even if live prices endpoint is temporarily down
     }
 
-    // 3. Dynamic binding with Manager: If manager indices exist, they are the single source of truth
+    // 3. Dynamic binding with Manager: strictly allow EGX indices only
     if (TranslationService.hasManagedIndices) {
       final result = <MarketIndexModel>[];
+      final seenKeys = <String>{};
       for (final managed in TranslationService.managedIndices) {
-        // Skip any blocked index
-        if (TranslationService.isBlocked(managed.symbol)) {
+        if (!EgxSymbol.isEgxIndex(managed.symbol) ||
+            TranslationService.isBlocked(managed.symbol)) {
+          continue;
+        }
+        final normKey = TranslationService.normalizeIndexKey(managed.symbol);
+        if (normKey.isEmpty || !seenKeys.add(normKey)) {
           continue;
         }
 
-        // Match live market data
         MarketIndexModel? matchedLive;
         for (final entry in liveByNormalizedKey.entries) {
           if (TranslationService.matchIndexSymbols(managed.symbol, entry.key)) {
@@ -128,9 +317,11 @@ class StockService {
         }
 
         final preferredName = managed.preferredName;
-        final canonicalTicker = matchedLive?.ticker.isNotEmpty == true
-            ? matchedLive!.ticker
-            : (managed.symbol.startsWith('EGX:') ? managed.symbol : 'EGX:${managed.symbol}');
+        final canonicalTicker = (matchedLive != null &&
+                matchedLive.ticker.isNotEmpty &&
+                EgxSymbol.isEgxIndex(matchedLive.ticker))
+            ? EgxSymbol.qualify(matchedLive.ticker)
+            : EgxSymbol.qualify(managed.symbol);
 
         if (matchedLive != null && matchedLive.value > 0) {
           result.add(
@@ -153,74 +344,42 @@ class StockService {
           );
         }
       }
-      return result;
+      if (result.isNotEmpty) {
+        return result;
+      }
     }
 
-    // 4. Fallback if manager has no index config: use Gateway indices list
-    final listData = await ApiClient.get(
-      ApiEndpoints.indicesList(
-        country: ApiKeys.defaultCountry,
-        exchange: ApiKeys.egyptExchange,
-      ),
-    );
-    LastUpdateService.updateFromApi(listData);
-
-    final listResponse = listData['response'];
-    if (listResponse is! List) {
-      return <MarketIndexModel>[];
-    }
-
+    // 4. EGX-only fallback from indices_latest (never calls deprecated 404 indices_list)
     final seenTickers = <String>{};
     final fallbackIndices = <MarketIndexModel>[];
-
-    for (final entry in listResponse.whereType<Map>()) {
-      final rawExchange = (entry['exchange'] ?? '').toString().trim().toUpperCase();
-      if (rawExchange.isNotEmpty && !rawExchange.contains('EGX')) {
-        continue;
-      }
-      final rawSymbol = (entry['symbol'] ?? entry['ticker'] ?? '').toString().trim().toUpperCase();
-      if (rawSymbol.startsWith('FTSE:') ||
-          rawSymbol.contains('AIM') ||
-          rawSymbol.contains('MIB') ||
-          rawSymbol.contains('ITMC')) {
-        continue;
-      }
-      final index = MarketIndexModel.fromJson(Map<String, dynamic>.from(entry));
-      final normKey = TranslationService.normalizeIndexKey(index.ticker);
+    for (final index in liveByNormalizedKey.values) {
+      final canonical = EgxSymbol.qualify(index.ticker);
+      final normKey = TranslationService.normalizeIndexKey(canonical);
       if (normKey.isEmpty || !seenTickers.add(normKey)) {
         continue;
       }
-      if (TranslationService.isBlocked(index.ticker)) {
+      if (TranslationService.isBlocked(canonical) ||
+          !EgxSymbol.isEgxIndex(canonical)) {
         continue;
       }
-
-      MarketIndexModel? matchedLive;
-      for (final liveEntry in liveByNormalizedKey.entries) {
-        if (TranslationService.matchIndexSymbols(index.ticker, liveEntry.key)) {
-          matchedLive = liveEntry.value;
-          break;
-        }
-      }
-
       final resolvedName = TranslationService.resolveIndexDisplayName(
-        ticker: index.ticker,
+        ticker: canonical,
         fallbackName: index.name,
       );
-
-      if (matchedLive != null && matchedLive.value > 0) {
-        fallbackIndices.add(
-          matchedLive.copyWith(
-            ticker: index.ticker,
-            name: resolvedName,
-            hasMarketData: true,
-          ),
-        );
-      } else {
-        fallbackIndices.add(
-          index.copyWith(name: resolvedName),
-        );
-      }
+      fallbackIndices.add(
+        index.copyWith(
+          ticker: canonical,
+          name: resolvedName,
+          hasMarketData: index.value > 0,
+        ),
+      );
     }
+
+    fallbackIndices.sort((a, b) {
+      final aMain = _tickerMatches(a.ticker, ApiKeys.egyptMainIndexTicker) ? 0 : 1;
+      final bMain = _tickerMatches(b.ticker, ApiKeys.egyptMainIndexTicker) ? 0 : 1;
+      return aMain.compareTo(bMain);
+    });
 
     return fallbackIndices;
   }
@@ -234,6 +393,15 @@ class StockService {
   }
 
   static Future<List<StockModel>> getTopGainers({int limit = 10}) async {
+    ensureSocketCacheBinding();
+    if (hasFreshStocksCache && _stocksCache!.length >= 50) {
+      final gainers = mergeLatestSocketQuotes(_stocksCache!)
+          .where((s) => s.price > 0 && s.changePercent > 0)
+          .toList()
+        ..sort((a, b) => b.changePercent.compareTo(a.changePercent));
+      return gainers.take(limit).toList();
+    }
+
     await TranslationService.getTranslations();
     final data = await ApiClient.get(
       ApiEndpoints.latest(
@@ -251,20 +419,32 @@ class StockService {
 
     final stocks = _parseStocks(data);
     final attached = await attachArabicNames(stocks);
-    final allowed = attached
-        .where((s) =>
-            TranslationService.isStockAllowed(s.symbol, s.id) &&
-            s.price > 0 &&
-            s.changePercent > 0)
-        .take(limit)
-        .toList();
+    final allowed = mergeLatestSocketQuotes(
+      attached
+          .where((s) =>
+              TranslationService.isStockAllowed(s.symbol, s.id) &&
+              s.price > 0 &&
+              s.changePercent > 0)
+          .take(limit)
+          .toList(),
+    );
 
-    // Auto-subscribe to live quotes
-    LiveSocketService.instance.subscribeBatch(allowed.map((s) => s.symbol).toList());
+    LiveSocketService.instance.subscribeBatch(
+      allowed.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
+    );
     return allowed;
   }
 
   static Future<List<StockModel>> getTopLosers({int limit = 10}) async {
+    ensureSocketCacheBinding();
+    if (hasFreshStocksCache && _stocksCache!.length >= 50) {
+      final losers = mergeLatestSocketQuotes(_stocksCache!)
+          .where((s) => s.price > 0 && s.changePercent < 0)
+          .toList()
+        ..sort((a, b) => a.changePercent.compareTo(b.changePercent));
+      return losers.take(limit).toList();
+    }
+
     await TranslationService.getTranslations();
     final data = await ApiClient.get(
       ApiEndpoints.latest(
@@ -282,45 +462,75 @@ class StockService {
 
     final stocks = _parseStocks(data);
     final attached = await attachArabicNames(stocks);
-    final allowed = attached
-        .where((s) =>
-            TranslationService.isStockAllowed(s.symbol, s.id) &&
-            s.price > 0 &&
-            s.changePercent < 0)
-        .take(limit)
-        .toList();
+    final allowed = mergeLatestSocketQuotes(
+      attached
+          .where((s) =>
+              TranslationService.isStockAllowed(s.symbol, s.id) &&
+              s.price > 0 &&
+              s.changePercent < 0)
+          .take(limit)
+          .toList(),
+    );
 
-    // Auto-subscribe to live quotes
-    LiveSocketService.instance.subscribeBatch(allowed.map((s) => s.symbol).toList());
+    LiveSocketService.instance.subscribeBatch(
+      allowed.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
+    );
     return allowed;
   }
 
   static bool _matchesSymbolOrId(StockModel a, String query) {
-    final q = query.trim().toUpperCase();
-    final nq = _norm(q).toUpperCase();
-    final aSym = a.symbol.trim().toUpperCase();
-    final anSym = _norm(aSym).toUpperCase();
-    final aId = a.id.trim().toUpperCase();
-    final anId = _norm(aId).toUpperCase();
-    return aSym == q || anSym == nq || aId == q || anId == nq || anSym == q || aSym == nq;
+    return a.matchesSymbol(query);
   }
 
-  static Future<List<StockModel>> getBySymbols(List<String> symbols) async {
+  static Future<List<StockModel>> getBySymbols(
+    List<String> symbols, {
+    bool forceRefresh = false,
+  }) async {
     if (symbols.isEmpty) return [];
+    ensureSocketCacheBinding();
     await TranslationService.getTranslations();
-    final allowedSymbols = symbols
-        .where((s) => TranslationService.isStockAllowed(s))
-        .toList();
+    final allowedSymbols =
+        symbols.where((s) => TranslationService.isStockAllowed(s)).toList();
     if (allowedSymbols.isEmpty) return [];
 
-    // Ensure stocks cache exists so logos and details are available
+    // Ensure stocks cache exists so logos & cached prices avoid duplicate calls
     if (_stocksCache == null || _stocksCache!.isEmpty) {
       try {
         await getStocksList();
       } catch (_) {}
     }
 
-    final joined = allowedSymbols.join(',');
+    final socketLive = LiveSocketService.instance.isAuthenticated;
+    final canServeFromCache =
+        !forceRefresh && (hasFreshStocksCache || socketLive);
+
+    final resolvedByKey = <String, StockModel>{};
+    final missingSymbols = <String>[];
+
+    for (final sym in allowedSymbols) {
+      final cached = canServeFromCache ? _findCachedSymbol(sym) : null;
+      if (cached != null) {
+        resolvedByKey[EgxSymbol.qualify(sym)] = mergeLatestSocketQuote(cached);
+      } else {
+        missingSymbols.add(sym);
+      }
+    }
+
+    if (missingSymbols.isEmpty) {
+      final cachedMatches = allowedSymbols
+          .map((s) => resolvedByKey[EgxSymbol.qualify(s)])
+          .whereType<StockModel>()
+          .toList();
+      LiveSocketService.instance.subscribeBatch(
+        cachedMatches
+            .where((s) => s.canUseWebSocket)
+            .map((s) => s.symbol)
+            .toList(),
+      );
+      return cachedMatches;
+    }
+
+    final joined = missingSymbols.map(EgxSymbol.qualify).join(',');
     final data = await ApiClient.get(
       ApiEndpoints.latest(
         symbol: joined,
@@ -328,6 +538,7 @@ class StockService {
         type: 'stock',
         subType: 'common',
       ),
+      forceRefresh: forceRefresh,
     );
 
     LastUpdateService.updateFromApi(data);
@@ -335,33 +546,49 @@ class StockService {
     final stocks = _parseStocks(data);
     final attached = await attachArabicNames(stocks);
 
-    // Enrich with selfLogo from _stocksCache if missing
+    // Enrich with selfLogo from _stocksCache if missing & merge socket quote
     final enriched = attached.map((s) {
-      if (s.selfLogo != null && s.selfLogo!.trim().isNotEmpty) return s;
-      if (_stocksCache != null && _stocksCache!.isNotEmpty) {
+      var item = s;
+      if ((item.selfLogo == null || item.selfLogo!.trim().isEmpty) &&
+          _stocksCache != null &&
+          _stocksCache!.isNotEmpty) {
         for (final cached in _stocksCache!) {
-          if (_matchesSymbolOrId(cached, s.symbol) || _matchesSymbolOrId(cached, s.id)) {
+          if (_matchesSymbolOrId(cached, item.symbol) ||
+              _matchesSymbolOrId(cached, item.id)) {
             if (cached.selfLogo != null && cached.selfLogo!.trim().isNotEmpty) {
-              return s.copyWith(selfLogo: cached.selfLogo);
+              item = item.copyWith(selfLogo: cached.selfLogo);
+              break;
             }
           }
         }
       }
-      return s;
+      return mergeLatestSocketQuote(item);
     }).toList();
 
-    final allowed = enriched
-        .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
-        .toList();
+    for (final s in enriched) {
+      if (TranslationService.isStockAllowed(s.symbol, s.id)) {
+        _cacheDetailAndProfile(s);
+        resolvedByKey[EgxSymbol.qualify(s.symbol)] = s;
+      }
+    }
 
-    LiveSocketService.instance.subscribeBatch(allowed.map((s) => s.symbol).toList());
-    return allowed;
-  }
+    final combined = <StockModel>[];
+    for (final sym in allowedSymbols) {
+      final match = resolvedByKey[EgxSymbol.qualify(sym)] ??
+          enriched.cast<StockModel?>().firstWhere(
+                (s) => s != null && s.matchesSymbol(sym),
+                orElse: () => null,
+              );
+      if (match != null &&
+          TranslationService.isStockAllowed(match.symbol, match.id)) {
+        combined.add(match);
+      }
+    }
 
-  static String _norm(String s) {
-    final t = s.trim();
-    if (t.isEmpty) return t;
-    return t.contains(':') ? t.split(':').last.trim() : t;
+    LiveSocketService.instance.subscribeBatch(
+      combined.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
+    );
+    return combined;
   }
 
   static Future<List<StockModel>> getStocksList({
@@ -369,162 +596,283 @@ class StockService {
     int page = 1,
     bool forceRefresh = false,
   }) async {
+    ensureSocketCacheBinding();
     await TranslationService.getTranslations();
     final now = DateTime.now();
-    if (!forceRefresh &&
-        page == 1 &&
+
+    if (page == 1 &&
         _stocksCache != null &&
+        _stocksCache!.isNotEmpty &&
         _lastStocksCacheFetch != null &&
-        _stocksCacheCatalogVersion == TranslationService.catalogVersion &&
-        now.difference(_lastStocksCacheFetch!) < const Duration(minutes: 1)) {
-      return perPage < _stocksCache!.length
-          ? _stocksCache!.take(perPage).toList()
-          : _stocksCache!;
-    }
-
-    final results = await Future.wait([
-      ApiClient.get(
-        ApiEndpoints.latest(
-          country: ApiKeys.defaultCountry,
-          perPage: perPage,
-          page: page,
-          getProfile: true,
-          type: 'stock',
-          subType: 'common',
-        ),
-      ),
-      ApiClient.get(
-        ApiEndpoints.list(
-          country: ApiKeys.defaultCountry,
-          perPage: perPage,
-          page: page,
-        ),
-      ),
-    ]);
-
-    final latestData = results[0];
-    final listData = results[1];
-
-    LastUpdateService.updateFromApi(latestData);
-    LastUpdateService.updateFromApi(listData);
-
-    final latestStocks = _parseStocks(latestData);
-    final listStocks = _parseStocks(listData);
-
-    final Map<String, String> logoById = {};
-    final Map<String, String> logoBySymbol = {};
-    final Map<String, String> logoByNormSymbol = {};
-
-    for (final s in listStocks) {
-      final logo = s.selfLogo?.trim();
-      if (logo == null || logo.isEmpty) continue;
-
-      if (s.id.trim().isNotEmpty) {
-        logoById[s.id.trim()] = logo;
-        logoById[_norm(s.id)] = logo;
+        _stocksCacheCatalogVersion == TranslationService.catalogVersion) {
+      final age = now.difference(_lastStocksCacheFetch!);
+      if ((!forceRefresh && age < _stocksCacheTtl) ||
+          (forceRefresh && age < _forceRefreshMinGap)) {
+        final merged = mergeLatestSocketQuotes(_stocksCache!);
+        return perPage < merged.length ? merged.take(perPage).toList() : merged;
       }
+    }
 
-      if (s.symbol.trim().isNotEmpty) {
-        logoBySymbol[s.symbol.trim()] = logo;
-        logoByNormSymbol[_norm(s.symbol)] = logo;
+    if (page == 1 && _stocksInFlight != null) {
+      final existing = mergeLatestSocketQuotes(await _stocksInFlight!);
+      return perPage < existing.length
+          ? existing.take(perPage).toList()
+          : existing;
+    }
+
+    // Single Smart API call (`advance?merge=latest,profile`) — already includes selfLogo
+    final requestPerPage = page == 1 && perPage < 500 ? 500 : perPage;
+    final future = _fetchStocksPage(
+      perPage: requestPerPage,
+      page: page,
+      forceRefresh: forceRefresh,
+    );
+
+    if (page == 1) {
+      _stocksInFlight = future;
+    }
+
+    try {
+      final allowed = await future;
+      if (page == 1) {
+        _stocksCache = allowed;
+        _lastStocksCacheFetch = DateTime.now();
+        _stocksCacheCatalogVersion = TranslationService.catalogVersion;
       }
-
-      final nSym = _norm(s.symbol);
-      if (nSym.isNotEmpty) logoByNormSymbol[nSym] = logo;
+      final merged = mergeLatestSocketQuotes(allowed);
+      return perPage < merged.length ? merged.take(perPage).toList() : merged;
+    } catch (_) {
+      if (page == 1 && _stocksCache != null && _stocksCache!.isNotEmpty) {
+        final merged = mergeLatestSocketQuotes(_stocksCache!);
+        return perPage < merged.length ? merged.take(perPage).toList() : merged;
+      }
+      rethrow;
+    } finally {
+      if (page == 1 && identical(_stocksInFlight, future)) {
+        _stocksInFlight = null;
+      }
     }
-
-    final merged = latestStocks.map((s) {
-      final existing = s.selfLogo?.trim();
-      if (existing != null && existing.isNotEmpty) return s;
-
-      final id = s.id.trim();
-      final sym = s.symbol.trim();
-      final nId = _norm(id);
-      final nSym = _norm(sym);
-
-      final logo = logoById[id] ??
-          logoById[nId] ??
-          logoBySymbol[sym] ??
-          logoByNormSymbol[nSym];
-
-      if (logo == null || logo.trim().isEmpty) return s;
-      return s.copyWith(selfLogo: logo);
-    }).toList();
-
-    final result = await attachArabicNames(merged);
-    final allowed = result
-        .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
-        .toList();
-
-    if (page == 1 && perPage >= 200) {
-      _stocksCache = allowed;
-      _lastStocksCacheFetch = DateTime.now();
-      _stocksCacheCatalogVersion = TranslationService.catalogVersion;
-    }
-
-    // Subscribe all stocks in batch
-    LiveSocketService.instance.subscribeBatch(allowed.map((s) => s.symbol).toList());
-
-    return allowed;
   }
 
-  /// ✅ Fetch Investment Funds (صناديق الاستثمار - تشمل كافة الصناديق والريت في البورصة المصرية مثل EGX:EGREF)
-  /// CRITICAL ARCHITECTURAL RULE: Funds/REITs are strictly REST API only (never WebSocket).
-  static Future<List<StockModel>> getAssetsByCategory(String category) async {
-    final cat = category.toLowerCase().trim();
-    if (cat == 'funds' || cat == 'fund' || cat == 'reits' || cat == 'reit' || cat == 'etfs' || cat == 'etf') {
-      try {
-        await TranslationService.getTranslations();
-        final data = await ApiClient.get(
-          ApiEndpoints.latest(
-            country: ApiKeys.defaultCountry,
-            exchange: ApiKeys.egyptExchange,
-            getProfile: true,
-            type: 'fund',
-            perPage: 100,
-          ),
-        );
-        final stocks = _parseStocks(data);
-        final attached = await attachArabicNames(stocks);
-        final allowed = attached
-            .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
-            .toList();
-
-        if (allowed.isNotEmpty) return allowed;
-
-        // Fallback: query with subType: 'reit' in case upstream API requires specific subType
-        final fallbackData = await ApiClient.get(
-          ApiEndpoints.latest(
-            country: ApiKeys.defaultCountry,
-            exchange: ApiKeys.egyptExchange,
-            getProfile: true,
-            type: 'fund',
-            subType: 'reit',
-            perPage: 100,
-          ),
-        );
-        final fbStocks = _parseStocks(fallbackData);
-        final fbAttached = await attachArabicNames(fbStocks);
-        return fbAttached
-            .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
-            .toList();
-      } catch (_) {
-        return <StockModel>[];
-      }
-    }
-
-    // Default to stocks
-    return getStocksList();
-  }
-
-  static Future<StockModel> getStockDetail(String symbol) async {
-    final data = await ApiClient.get(
+  static Future<List<StockModel>> _fetchStocksPage({
+    required int perPage,
+    required int page,
+    required bool forceRefresh,
+  }) async {
+    final latestData = await ApiClient.get(
       ApiEndpoints.latest(
-        symbol: symbol,
+        country: ApiKeys.defaultCountry,
+        perPage: perPage,
+        page: page,
         getProfile: true,
         type: 'stock',
         subType: 'common',
       ),
+      forceRefresh: forceRefresh,
+    );
+
+    LastUpdateService.updateFromApi(latestData);
+
+    final latestStocks = _parseStocks(latestData);
+    final result = await attachArabicNames(latestStocks);
+    final allowed = mergeLatestSocketQuotes(
+      result
+          .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
+          .toList(),
+    );
+
+    for (final stock in allowed) {
+      _cacheDetailAndProfile(stock);
+    }
+
+    LiveSocketService.instance.subscribeBatch(
+      allowed.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
+    );
+
+    return allowed;
+  }
+
+  /// ✅ Fetch Investment Funds (صناديق الاستثمار) with 10m cache & dedup
+  /// CRITICAL ARCHITECTURAL RULE: Funds/REITs are strictly REST API only (never WebSocket).
+  static Future<List<StockModel>> getAssetsByCategory(
+    String category, {
+    bool forceRefresh = false,
+  }) async {
+    final cat = category.toLowerCase().trim();
+    if (cat == 'funds' ||
+        cat == 'fund' ||
+        cat == 'reits' ||
+        cat == 'reit' ||
+        cat == 'etfs' ||
+        cat == 'etf') {
+      final now = DateTime.now();
+      if (!forceRefresh &&
+          _fundsCache != null &&
+          _lastFundsCacheFetch != null &&
+          now.difference(_lastFundsCacheFetch!) < const Duration(minutes: 10)) {
+        return _fundsCache!;
+      }
+
+      if (_fundsInFlight != null) {
+        return _fundsInFlight!;
+      }
+
+      final future = _fetchFunds(forceRefresh: forceRefresh);
+      _fundsInFlight = future;
+      try {
+        final allowed = await future;
+        _fundsCache = allowed;
+        _lastFundsCacheFetch = DateTime.now();
+        return allowed;
+      } catch (_) {
+        return _fundsCache ?? <StockModel>[];
+      } finally {
+        if (identical(_fundsInFlight, future)) {
+          _fundsInFlight = null;
+        }
+      }
+    }
+
+    return getStocksList();
+  }
+
+  static Future<List<StockModel>> _fetchFunds({
+    required bool forceRefresh,
+  }) async {
+    try {
+      await TranslationService.getTranslations();
+      final data = await ApiClient.get(
+        ApiEndpoints.latest(
+          country: ApiKeys.defaultCountry,
+          exchange: ApiKeys.egyptExchange,
+          getProfile: true,
+          type: 'fund',
+          perPage: 100,
+        ),
+        forceRefresh: forceRefresh,
+      );
+      final stocks = _parseStocks(data);
+      if (stocks.isEmpty) return <StockModel>[];
+      final attached = await attachArabicNames(stocks);
+      return attached
+          .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
+          .toList();
+    } catch (_) {
+      return _fundsCache ?? <StockModel>[];
+    }
+  }
+
+  static void _cacheDetailAndProfile(
+    StockModel stock, {
+    Map<String, dynamic>? rawResponseMap,
+  }) {
+    final key = EgxSymbol.qualify(stock.symbol);
+    if (key.isEmpty) return;
+    final now = DateTime.now();
+    _stockDetailCache[key] = _CachedItem<StockModel>(stock, now);
+
+    if (rawResponseMap != null) {
+      _companyProfileCache[key] = _CachedItem<CompanyProfileModel>(
+        CompanyProfileModel.fromJson(
+          {'response': rawResponseMap},
+          symbol: stock.symbol,
+          nameAr: stock.displayName,
+        ),
+        now,
+      );
+    } else if (stock.sector != null ||
+        stock.isin != null ||
+        stock.name.trim().isNotEmpty) {
+      _companyProfileCache[key] = _CachedItem<CompanyProfileModel>(
+        CompanyProfileModel(
+          ticker: key,
+          symbol: key,
+          name: stock.name.trim().isNotEmpty ? stock.name : stock.displayName,
+          nameAr: stock.arabicName ?? stock.displayName,
+          sector: stock.sector ?? '',
+          isin: stock.isin ?? '',
+          currency: 'EGP',
+          exchange: ApiKeys.egyptExchange,
+          subType: stock.subType.isNotEmpty ? stock.subType : 'common',
+          selfLogo: stock.selfLogo,
+        ),
+        now,
+      );
+    }
+  }
+
+  static Future<StockModel> getStockDetail(
+    String symbol, {
+    StockModel? seed,
+    bool forceRefresh = false,
+  }) async {
+    ensureSocketCacheBinding();
+    final canonical = EgxSymbol.qualify(symbol);
+    final now = DateTime.now();
+
+    if (!forceRefresh) {
+      final cached = _stockDetailCache[canonical];
+      final isLiveOrFresh = cached != null &&
+          cached.value.price > 0 &&
+          (LiveSocketService.instance.isAuthenticated ||
+              now.difference(cached.fetchedAt) < _detailCacheTtl);
+      if (isLiveOrFresh) {
+        final merged = mergeLatestSocketQuote(cached.value);
+        if (merged.canUseWebSocket) {
+          LiveSocketService.instance.subscribe(merged.symbol);
+        }
+        return merged;
+      }
+
+      if (hasFreshStocksCache || LiveSocketService.instance.isAuthenticated) {
+        final found = _findCachedSymbol(canonical);
+        if (found != null && found.price > 0) {
+          final merged = mergeLatestSocketQuote(found);
+          _cacheDetailAndProfile(merged);
+          if (merged.canUseWebSocket) {
+            LiveSocketService.instance.subscribe(merged.symbol);
+          }
+          return merged;
+        }
+      }
+    }
+
+    if (_detailInFlight.containsKey(canonical)) {
+      return _detailInFlight[canonical]!;
+    }
+
+    final future =
+        _fetchStockDetail(canonical, seed: seed, forceRefresh: forceRefresh);
+    _detailInFlight[canonical] = future;
+    try {
+      return await future;
+    } catch (_) {
+      final stale = _stockDetailCache[canonical]?.value;
+      if (stale != null) return mergeLatestSocketQuote(stale);
+      if (seed != null) return mergeLatestSocketQuote(seed);
+      rethrow;
+    } finally {
+      if (identical(_detailInFlight[canonical], future)) {
+        _detailInFlight.remove(canonical);
+      }
+    }
+  }
+
+  static Future<StockModel> _fetchStockDetail(
+    String canonical, {
+    StockModel? seed,
+    required bool forceRefresh,
+  }) async {
+    final isFundOrIndex = seed != null &&
+        (seed.isFund || seed.isReit || seed.isEtf || seed.isIndex);
+    final data = await ApiClient.get(
+      ApiEndpoints.latest(
+        symbol: canonical,
+        getProfile: true,
+        type: isFundOrIndex ? seed.type : 'stock',
+        subType: isFundOrIndex ? seed.subType : 'common',
+      ),
+      forceRefresh: forceRefresh,
     );
 
     LastUpdateService.updateFromApi(data);
@@ -532,24 +880,39 @@ class StockService {
     final list = _parseStocks(data);
     if (list.isEmpty) throw Exception('لم يتم العثور على بيانات السهم');
 
-    final translated = await attachArabicNames([list.first]);
+    final exact =
+        list.where((stock) => EgxSymbol.matches(stock.symbol, canonical)).toList();
+    final selected = exact.isNotEmpty ? exact.first : list.first;
+
+    final translated = await attachArabicNames([selected]);
     var result = translated.first;
 
-    if ((result.selfLogo == null || result.selfLogo!.trim().isEmpty) &&
-        _stocksCache != null &&
-        _stocksCache!.isNotEmpty) {
-      for (final cached in _stocksCache!) {
-        if (_matchesSymbolOrId(cached, result.symbol) ||
-            _matchesSymbolOrId(cached, result.id)) {
-          if (cached.selfLogo != null && cached.selfLogo!.trim().isNotEmpty) {
-            result = result.copyWith(selfLogo: cached.selfLogo);
-            break;
+    if ((result.selfLogo == null || result.selfLogo!.trim().isEmpty)) {
+      final seedLogo = seed?.selfLogo?.trim();
+      if (seedLogo != null && seedLogo.isNotEmpty) {
+        result = result.copyWith(selfLogo: seedLogo);
+      } else if (_stocksCache != null && _stocksCache!.isNotEmpty) {
+        for (final cached in _stocksCache!) {
+          if (_matchesSymbolOrId(cached, result.symbol) ||
+              _matchesSymbolOrId(cached, result.id)) {
+            if (cached.selfLogo != null && cached.selfLogo!.trim().isNotEmpty) {
+              result = result.copyWith(selfLogo: cached.selfLogo);
+              break;
+            }
           }
         }
       }
     }
 
-    // Subscribe single symbol for fast streaming ONLY if it is a common stock
+    result = mergeLatestSocketQuote(result);
+
+    final rawList = data['response'];
+    Map<String, dynamic>? rawSelected;
+    if (rawList is List) {
+      rawSelected = EgxSymbol.pickPreferred(rawList, symbol: canonical);
+    }
+    _cacheDetailAndProfile(result, rawResponseMap: rawSelected);
+
     if (result.canUseWebSocket) {
       LiveSocketService.instance.subscribe(result.symbol);
     }
@@ -557,71 +920,71 @@ class StockService {
     return result;
   }
 
+  /// ✅ Unified cached History call (prevents duplicate 1y + 1h requests)
+  static Future<Map<String, dynamic>> getHistory({
+    required String symbol,
+    String period = '1d',
+    int length = 300,
+    bool isIndex = false,
+    bool forceRefresh = false,
+  }) {
+    final endpoint = ApiEndpoints.history(
+      symbol: symbol,
+      period: period,
+      length: length,
+      isIndex: isIndex,
+    );
+    return ApiClient.get(endpoint, forceRefresh: forceRefresh);
+  }
+
   static Future<StockIndicatorModel> getIndicators(
     String symbol, {
     bool isIndex = false,
+    bool forceRefresh = false,
   }) async {
     final data = await ApiClient.get(
       ApiEndpoints.indicators(symbol: symbol, isIndex: isIndex),
+      forceRefresh: forceRefresh,
     );
     LastUpdateService.updateFromApi(data);
-    return StockIndicatorModel.fromJson(data);
+    return StockIndicatorModel.fromJson(data, symbol: symbol);
   }
 
   static Future<StockPerformanceModel> getPerformance(
     String symbol, {
     bool isIndex = false,
+    bool forceRefresh = false,
   }) async {
     try {
       final data = await ApiClient.get(
         ApiEndpoints.performance(symbol: symbol, isIndex: isIndex),
+        forceRefresh: forceRefresh,
       );
       LastUpdateService.updateFromApi(data);
-      return StockPerformanceModel.fromJson(data);
+      return StockPerformanceModel.fromJson(data, symbol: symbol);
     } catch (_) {
       return StockPerformanceModel.fallback(symbol);
     }
   }
 
   // ===================================================================
-  // ✅ Dividends (توزيعات الأرباح)
-  // ===================================================================
-  static Future<DividendData> getDividends(String symbol) async {
-    try {
-      final url = ApiEndpoints.dividend(symbol: symbol);
-      final data = await ApiClient.get(url);
-      final resp = data['response'];
-      if (resp is Map) {
-        // May be nested under symbol
-        final stockMap = resp[symbol] ?? resp.values.firstWhere((v) => v is Map, orElse: () => null);
-        if (stockMap is Map) {
-          return DividendData.fromJson(Map<String, dynamic>.from(stockMap));
-        }
-      }
-      return DividendData(
-        ticker: symbol,
-        payouts: const [],
-        historyYield: const {},
-      );
-    } catch (_) {
-      return DividendData(
-        ticker: symbol,
-        payouts: const [],
-        historyYield: const {},
-      );
-    }
-  }
-
-  // ===================================================================
   // ✅ Analyst Forecasts (توقعات المحللين)
   // ===================================================================
-  static Future<StockForecast> getForecast(String symbol) async {
+  static Future<StockForecast> getForecast(
+    String symbol, {
+    bool forceRefresh = false,
+  }) async {
     try {
       final url = ApiEndpoints.forecast(symbol: symbol);
-      final data = await ApiClient.get(url);
+      final data = await ApiClient.get(url, forceRefresh: forceRefresh);
       final resp = data['response'];
       if (resp is Map) {
-        final stockMap = resp[symbol] ?? resp.values.firstWhere((v) => v is Map, orElse: () => null);
+        final responseMap = Map<String, dynamic>.from(resp);
+        final stockMap = EgxSymbol.pickPreferredEntry(
+              responseMap,
+              symbol: symbol,
+            ) ??
+            resp.values.firstWhere((v) => v is Map, orElse: () => null);
         if (stockMap is Map) {
           return StockForecast.fromJson(Map<String, dynamic>.from(stockMap));
         }
@@ -635,13 +998,62 @@ class StockService {
   // ===================================================================
   // ✅ Financial Statements & Ratios (القوائم المالية والنسب)
   // ===================================================================
-  static Future<FinancialsData> getFinancials(String symbol) async {
+  static Future<FinancialsData> getFinancials(
+    String symbol, {
+    bool forceRefresh = false,
+  }) async {
+    final canonical = EgxSymbol.qualify(symbol);
+    final now = DateTime.now();
+    if (!forceRefresh) {
+      final cached = _financialsCache[canonical];
+      if (cached != null &&
+          now.difference(cached.fetchedAt) < const Duration(minutes: 15)) {
+        return cached.value;
+      }
+    }
+
+    if (_financialsInFlight.containsKey(canonical)) {
+      return _financialsInFlight[canonical]!;
+    }
+
+    final future = _fetchFinancials(canonical, forceRefresh: forceRefresh);
+    _financialsInFlight[canonical] = future;
+    try {
+      final result = await future;
+      _financialsCache[canonical] =
+          _CachedItem<FinancialsData>(result, DateTime.now());
+      return result;
+    } catch (_) {
+      return _financialsCache[canonical]?.value ?? FinancialsData(ticker: symbol);
+    } finally {
+      if (identical(_financialsInFlight[canonical], future)) {
+        _financialsInFlight.remove(canonical);
+      }
+    }
+  }
+
+  static Future<FinancialsData> _fetchFinancials(
+    String symbol, {
+    required bool forceRefresh,
+  }) async {
     try {
       final futures = await Future.wait([
-        ApiClient.get(ApiEndpoints.statistics(symbol: symbol)).catchError((_) => <String, dynamic>{}),
-        ApiClient.get(ApiEndpoints.balanceSheet(symbol: symbol)).catchError((_) => <String, dynamic>{}),
-        ApiClient.get(ApiEndpoints.incomeStatements(symbol: symbol)).catchError((_) => <String, dynamic>{}),
-        ApiClient.get(ApiEndpoints.cashFlow(symbol: symbol)).catchError((_) => <String, dynamic>{}),
+        ApiClient.get(
+          ApiEndpoints.statistics(symbol: symbol),
+          forceRefresh: forceRefresh,
+        ).catchError((_) => <String, dynamic>{}),
+        ApiClient.get(
+          ApiEndpoints.balanceSheet(symbol: symbol),
+          forceRefresh: forceRefresh,
+        ).catchError((_) => <String, dynamic>{}),
+        ApiClient.get(
+          ApiEndpoints.incomeStatements(symbol: symbol),
+          forceRefresh: forceRefresh,
+        ).catchError((_) => <String, dynamic>{}),
+        ApiClient.get(
+          ApiEndpoints.cashFlow(symbol: symbol),
+          forceRefresh: forceRefresh,
+        ).catchError((_) => <String, dynamic>{}),
       ]);
 
       final statData = futures[0]['response'];
@@ -651,10 +1063,14 @@ class StockService {
 
       return FinancialsData(
         ticker: symbol,
-        ratios: FinancialsData.parseMetricsFromResponse(statData, subSection: 'statistics'),
-        balanceSheet: FinancialsData.parseMetricsFromResponse(balanceData, subSection: 'balance_sheet'),
-        incomeStatement: FinancialsData.parseMetricsFromResponse(incomeData, subSection: 'income_statement'),
-        cashFlow: FinancialsData.parseMetricsFromResponse(cashData, subSection: 'cash_flow'),
+        ratios: FinancialsData.parseMetricsFromResponse(statData,
+            subSection: 'statistics', symbol: symbol),
+        balanceSheet: FinancialsData.parseMetricsFromResponse(balanceData,
+            subSection: 'balance_sheet', symbol: symbol),
+        incomeStatement: FinancialsData.parseMetricsFromResponse(incomeData,
+            subSection: 'income_statement', symbol: symbol),
+        cashFlow: FinancialsData.parseMetricsFromResponse(cashData,
+            subSection: 'cash_flow', symbol: symbol),
       );
     } catch (_) {
       return FinancialsData(ticker: symbol);
@@ -662,30 +1078,23 @@ class StockService {
   }
 
   // ===================================================================
-  // ✅ Market Status (حالة السوق والعد التنازلي)
+  // ✅ Market Status (حالة السوق والعد التنازلي - حساب محلي دون استهلاك 503)
   // ===================================================================
-  static Future<MarketStatusModel> getMarketStatus({bool forceRefresh = false}) async {
+  static Future<MarketStatusModel> getMarketStatus({
+    bool forceRefresh = false,
+  }) async {
     final now = DateTime.now();
     if (!forceRefresh &&
         _cachedMarketStatus != null &&
         _lastMarketStatusFetch != null &&
-        now.difference(_lastMarketStatusFetch!) < const Duration(minutes: 3)) {
+        now.difference(_lastMarketStatusFetch!) < const Duration(seconds: 60)) {
       return _cachedMarketStatus!;
     }
 
-    try {
-      // Use benchmark stock EGX:COMI which has full EGX market hours and session profile
-      final url = ApiEndpoints.profile(symbol: 'EGX:COMI');
-      final data = await ApiClient.get(url);
-      final resp = data['response'];
-      if (resp is Map) {
-        _cachedMarketStatus = MarketStatusModel.fromJson(Map<String, dynamic>.from(resp));
-        _lastMarketStatusFetch = DateTime.now();
-        return _cachedMarketStatus!;
-      }
-    } catch (_) {}
-
-    return _cachedMarketStatus ?? MarketStatusModel.fallback();
+    final status = MarketStatusModel.calculateCurrentStatus();
+    _cachedMarketStatus = status;
+    _lastMarketStatusFetch = now;
+    return status;
   }
 
   // ===================================================================
@@ -696,7 +1105,8 @@ class StockService {
     required String to,
     required double amount,
   }) async {
-    final url = ApiEndpoints.currencyConverter(from: from, to: to, amount: amount);
+    final url =
+        ApiEndpoints.currencyConverter(from: from, to: to, amount: amount);
     final data = await ApiClient.get(url);
     return CurrencyConversionResult.fromJson(
       json: data,
@@ -713,6 +1123,7 @@ class StockService {
     required String symbol,
     String period = '1d',
     bool isIndex = false,
+    bool forceRefresh = false,
   }) async {
     try {
       final url = ApiEndpoints.pivotPoints(
@@ -720,45 +1131,80 @@ class StockService {
         period: period,
         isIndex: isIndex,
       );
-      final data = await ApiClient.get(url);
+      final data = await ApiClient.get(url, forceRefresh: forceRefresh);
       LastUpdateService.updateFromApi(data);
-      return StockPivotPointsModel.fromJson(data, symbol: symbol, period: period);
+      return StockPivotPointsModel.fromJson(data,
+          symbol: symbol, period: period);
     } catch (_) {
       return StockPivotPointsModel.fallback(symbol: symbol, period: period);
     }
   }
 
   // ===================================================================
-  // ✅ Company Profile (بروفايل الشركة)
+  // ✅ Company Profile (بروفايل الشركة - مدمج مع latest بدون get_profile المعطل)
   // ===================================================================
   static Future<CompanyProfileModel> getCompanyProfile(
     String symbol, {
     String? nameAr,
+    StockModel? seedStock,
+    bool forceRefresh = false,
   }) async {
-    // 1. Try getProfile endpoint first
-    try {
-      final url = ApiEndpoints.getProfile(symbol: symbol);
-      final data = await ApiClient.get(url);
-      if (data['status'] == true && data['response'] != null) {
-        LastUpdateService.updateFromApi(data);
-        return CompanyProfileModel.fromJson(data, symbol: symbol, nameAr: nameAr);
-      }
-    } catch (_) {}
+    final canonical = EgxSymbol.qualify(symbol);
+    final now = DateTime.now();
 
-    // 2. Fallback to latest with getProfile = true
+    if (!forceRefresh) {
+      final cached = _companyProfileCache[canonical];
+      if (cached != null &&
+          now.difference(cached.fetchedAt) < const Duration(minutes: 30)) {
+        return cached.value;
+      }
+
+      if (seedStock != null) {
+        _cacheDetailAndProfile(seedStock);
+        final seeded = _companyProfileCache[canonical]?.value;
+        if (seeded != null) return seeded;
+      }
+
+      final cachedDetail = _stockDetailCache[canonical]?.value;
+      if (cachedDetail != null) {
+        _cacheDetailAndProfile(cachedDetail);
+        final fromDetail = _companyProfileCache[canonical]?.value;
+        if (fromDetail != null) return fromDetail;
+      }
+
+      if (_stocksCache != null && _stocksCache!.isNotEmpty) {
+        for (final s in _stocksCache!) {
+          if (_matchesSymbolOrId(s, canonical)) {
+            _cacheDetailAndProfile(s);
+            final fromList = _companyProfileCache[canonical]?.value;
+            if (fromList != null) return fromList;
+            break;
+          }
+        }
+      }
+    }
+
     try {
-      final fallbackUrl = ApiEndpoints.latest(symbol: symbol, getProfile: true);
-      final data = await ApiClient.get(fallbackUrl);
+      final url = ApiEndpoints.latest(symbol: canonical, getProfile: true);
+      final data = await ApiClient.get(url, forceRefresh: forceRefresh);
       if (data['status'] == true && data['response'] != null) {
         LastUpdateService.updateFromApi(data);
-        return CompanyProfileModel.fromJson(data, symbol: symbol, nameAr: nameAr);
+        final profile = CompanyProfileModel.fromJson(
+          data,
+          symbol: symbol,
+          nameAr: nameAr,
+        );
+        _companyProfileCache[canonical] =
+            _CachedItem<CompanyProfileModel>(profile, DateTime.now());
+        return profile;
       }
     } catch (_) {}
 
     return CompanyProfileModel.fallback(symbol, nameAr: nameAr);
   }
 
-  static Future<List<StockModel>> attachArabicNames(List<StockModel> stocks) async {
+  static Future<List<StockModel>> attachArabicNames(
+      List<StockModel> stocks) async {
     final translations = await TranslationService.getTranslations();
     if (translations == null) return stocks;
 
@@ -773,9 +1219,16 @@ class StockService {
     if (resp is! List) throw Exception('صيغة response غير متوقعة');
     if (resp.isEmpty) return [];
 
-    return resp
+    final stocks = resp
         .whereType<Map>()
         .map((e) => StockModel.fromJson(Map<String, dynamic>.from(e)))
         .toList();
+
+    // Safety net: if the gateway ever ignores `exchange`, never let a foreign
+    // listing shadow the Egyptian one. Keep the original list when the gateway
+    // does not expose exchange prefixes at all (e.g. legacy proxy).
+    final egxOnly =
+        stocks.where((stock) => EgxSymbol.isEgx(stock.symbol)).toList();
+    return egxOnly.isNotEmpty ? egxOnly : stocks;
   }
 }

@@ -1,9 +1,10 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+import 'package:flutter/material.dart';
 
-import '../core/models/dividend_model.dart';
 import '../core/models/stock_forecast_model.dart';
 import '../core/models/stock_indicator_model.dart';
 import '../core/models/stock_model.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/utils/formatters.dart';
 import '../widgets/triangle_arrow.dart';
@@ -33,20 +34,70 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
   // Comparison Details
   StockIndicatorModel? _indicatorsA;
   StockIndicatorModel? _indicatorsB;
-  DividendData? _dividendA;
-  DividendData? _dividendB;
   StockForecast? _forecastA;
   StockForecast? _forecastB;
 
   bool _loadingDetails = false;
   DateTime _lastUpdateTime = DateTime.now();
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
     super.initState();
-    _stockA = widget.initialStockA;
-    _stockB = widget.initialStockB;
+    _stockA = widget.initialStockA != null
+        ? StockService.mergeLatestSocketQuote(widget.initialStockA!)
+        : null;
+    _stockB = widget.initialStockB != null
+        ? StockService.mergeLatestSocketQuote(widget.initialStockB!)
+        : null;
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadAllStocks();
+  }
+
+  @override
+  void dispose() {
+    _socketSub?.cancel();
+    super.dispose();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted) return;
+    bool changed = false;
+
+    final nextAll = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(nextAll, _allStocks)) {
+      _allStocks = nextAll;
+      changed = true;
+    }
+
+    var nextA = _stockA;
+    bool quoteUpdated = false;
+    if (nextA != null &&
+        nextA.canUseWebSocket &&
+        nextA.matchesSymbol(update.symbol)) {
+      nextA = nextA.applyLiveUpdate(update);
+      changed = true;
+      quoteUpdated = true;
+    }
+
+    var nextB = _stockB;
+    if (nextB != null &&
+        nextB.canUseWebSocket &&
+        nextB.matchesSymbol(update.symbol)) {
+      nextB = nextB.applyLiveUpdate(update);
+      changed = true;
+      quoteUpdated = true;
+    }
+
+    if (changed) {
+      setState(() {
+        _stockA = nextA;
+        _stockB = nextB;
+        if (quoteUpdated) {
+          _lastUpdateTime = DateTime.now();
+        }
+      });
+    }
   }
 
   Future<void> _loadAllStocks() async {
@@ -78,20 +129,18 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
         if (_stockA != null) ...[
           StockService.getIndicators(_stockA!.symbol, isIndex: _stockA!.isIndex)
               .catchError((_) => StockIndicatorModel.fallback()),
-          StockService.getDividends(_stockA!.symbol).catchError((_) => DividendData(ticker: _stockA!.symbol, payouts: const [], historyYield: const {})),
-          StockService.getForecast(_stockA!.symbol).catchError((_) => StockForecast(ticker: _stockA!.symbol)),
+          StockService.getForecast(_stockA!.symbol)
+              .catchError((_) => StockForecast(ticker: _stockA!.symbol)),
         ] else ...[
-          Future.value(null),
           Future.value(null),
           Future.value(null),
         ],
         if (_stockB != null) ...[
           StockService.getIndicators(_stockB!.symbol, isIndex: _stockB!.isIndex)
               .catchError((_) => StockIndicatorModel.fallback()),
-          StockService.getDividends(_stockB!.symbol).catchError((_) => DividendData(ticker: _stockB!.symbol, payouts: const [], historyYield: const {})),
-          StockService.getForecast(_stockB!.symbol).catchError((_) => StockForecast(ticker: _stockB!.symbol)),
+          StockService.getForecast(_stockB!.symbol)
+              .catchError((_) => StockForecast(ticker: _stockB!.symbol)),
         ] else ...[
-          Future.value(null),
           Future.value(null),
           Future.value(null),
         ],
@@ -100,11 +149,9 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
       if (mounted) {
         setState(() {
           _indicatorsA = futures[0] as StockIndicatorModel?;
-          _dividendA = futures[1] as DividendData?;
-          _forecastA = futures[2] as StockForecast?;
-          _indicatorsB = futures[3] as StockIndicatorModel?;
-          _dividendB = futures[4] as DividendData?;
-          _forecastB = futures[5] as StockForecast?;
+          _forecastA = futures[1] as StockForecast?;
+          _indicatorsB = futures[2] as StockIndicatorModel?;
+          _forecastB = futures[3] as StockForecast?;
           _loadingDetails = false;
         });
       }
@@ -282,11 +329,12 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
       },
     ).then((selected) {
       if (selected != null) {
+        final merged = StockService.mergeLatestSocketQuote(selected);
         setState(() {
           if (forStockA) {
-            _stockA = selected;
+            _stockA = merged;
           } else {
-            _stockB = selected;
+            _stockB = merged;
           }
         });
         _loadComparisonDetails();
@@ -507,7 +555,7 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
                                 ),
                                 const SizedBox(height: 6),
                                 const Text(
-                                  'يمكنك مقارنة الأسعار، التداولات، التوزيعات والمؤشرات الفنية جنباً إلى جنب.',
+                                  'يمكنك مقارنة الأسعار، التداولات، والمؤشرات الفنية جنباً إلى جنب.',
                                   style: TextStyle(
                                     fontFamily: 'Tajawal',
                                     fontSize: 12.5,
@@ -577,18 +625,15 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
                         ),
 
                         // ==========================================
-                        // SECTION 2: توزيعات الأرباح والمستهدفات
-                        // يختفي القسم بالكامل إذا كانت بيانات الأرباح والمستهدفات غير متوفرة من الـ API
+                        // SECTION 2: توقعات المحللين والمستهدفات
                         // ==========================================
-                        if ((_dividendA?.currentYield != null && _dividendA!.currentYield! > 0) ||
-                            (_dividendB?.currentYield != null && _dividendB!.currentYield! > 0) ||
-                            (_forecastA?.avgTarget != null && _forecastA!.avgTarget! > 0) ||
+                        if ((_forecastA?.avgTarget != null && _forecastA!.avgTarget! > 0) ||
                             (_forecastB?.avgTarget != null && _forecastB!.avgTarget! > 0)) ...[
                           const SizedBox(height: 20),
                           const Align(
                             alignment: Alignment.centerRight,
                             child: Text(
-                              'توزيعات الأرباح والمستهدفات',
+                              'توقعات المحللين والمستهدفات',
                               style: TextStyle(
                                 fontFamily: 'Tajawal',
                                 fontSize: 15.5,
@@ -603,28 +648,15 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
                             tickerA: tickerA,
                             tickerB: tickerB,
                             rows: [
-                              if ((_dividendA?.currentYield != null && _dividendA!.currentYield! > 0) ||
-                                  (_dividendB?.currentYield != null && _dividendB!.currentYield! > 0))
-                                _buildPriceDataRow(
-                                  title: 'عائد التوزيع الحالي',
-                                  valA: (_dividendA?.currentYield != null && _dividendA!.currentYield! > 0)
-                                      ? '${_dividendA!.currentYield!.toStringAsFixed(2)}%'
-                                      : '-',
-                                  valB: (_dividendB?.currentYield != null && _dividendB!.currentYield! > 0)
-                                      ? '${_dividendB!.currentYield!.toStringAsFixed(2)}%'
-                                      : '-',
-                                ),
-                              if ((_forecastA?.avgTarget != null && _forecastA!.avgTarget! > 0) ||
-                                  (_forecastB?.avgTarget != null && _forecastB!.avgTarget! > 0))
-                                _buildPriceDataRow(
-                                  title: 'متوسط السعر المستهدف',
-                                  valA: (_forecastA?.avgTarget != null && _forecastA!.avgTarget! > 0)
-                                      ? '${_forecastA!.avgTarget!.toStringAsFixed(2)} ج.م'
-                                      : '-',
-                                  valB: (_forecastB?.avgTarget != null && _forecastB!.avgTarget! > 0)
-                                      ? '${_forecastB!.avgTarget!.toStringAsFixed(2)} ج.م'
-                                      : '-',
-                                ),
+                              _buildPriceDataRow(
+                                title: 'متوسط السعر المستهدف',
+                                valA: (_forecastA?.avgTarget != null && _forecastA!.avgTarget! > 0)
+                                    ? '${_forecastA!.avgTarget!.toStringAsFixed(2)} ج.م'
+                                    : '-',
+                                valB: (_forecastB?.avgTarget != null && _forecastB!.avgTarget! > 0)
+                                    ? '${_forecastB!.avgTarget!.toStringAsFixed(2)} ج.م'
+                                    : '-',
+                              ),
                             ],
                           ),
                         ],

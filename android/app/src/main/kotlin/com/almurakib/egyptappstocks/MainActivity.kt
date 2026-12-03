@@ -125,8 +125,10 @@ class MainActivity : FlutterFragmentActivity() {
             "General Notifications",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "General app notifications"
+            description = "General app notifications & EGX price alerts"
             enableVibration(true)
+            enableLights(true)
+            setShowBadge(true)
         }
 
         manager.createNotificationChannel(channel)

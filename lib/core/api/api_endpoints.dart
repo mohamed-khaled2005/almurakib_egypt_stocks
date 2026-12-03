@@ -1,6 +1,24 @@
-﻿import 'api_keys.dart';
+import 'api_keys.dart';
+import '../utils/egx_symbol.dart';
 
 class ApiEndpoints {
+  /// Parameters shared by every single-symbol endpoint.
+  ///
+  /// The gateway aggregates the same short code across exchanges unless the
+  /// symbol is exchange-qualified or `exchange` is supplied. We always send
+  /// both so Egypt-only requests can never resolve to a foreign listing.
+  static Map<String, String> _symbolParams(
+    String symbol, {
+    bool isIndex = false,
+  }) {
+    return <String, String>{
+      'symbol': EgxSymbol.qualify(symbol),
+      'exchange': ApiKeys.egyptExchange,
+      'country': ApiKeys.defaultCountry,
+      if (isIndex) 'type': 'index',
+    };
+  }
+
   static String _build(String endpointKey, Map<String, String> params) {
     final endpoint = ApiKeys.resolveEndpoint(endpointKey);
     final baseUrl = ApiKeys.almurakibBaseUrl.trim();
@@ -17,49 +35,41 @@ class ApiEndpoints {
     }
 
     // Modern Smart API gateway format e.g. https://data.almurakib.com/api/v1/smart/stock/{endpoint}
-    final cleanBase =
-        baseUrl.endsWith('/') ? baseUrl.substring(0, baseUrl.length - 1) : baseUrl;
+    final cleanBase = baseUrl.endsWith('/')
+        ? baseUrl.substring(0, baseUrl.length - 1)
+        : baseUrl;
     final path = endpoint.startsWith('/') ? endpoint : '/$endpoint';
     return Uri.parse('$cleanBase$path').replace(queryParameters: qp).toString();
   }
 
-  /// ✅ Indices Latest - Always filtered by exchange=EGX
+  /// ✅ Indices Latest - Strictly filtered by exchange=EGX & country=egypt
   static String indicesLatest({
     String? exchange,
     String? symbol,
     String? symbols,
   }) {
-    final safeExchange = (exchange != null && exchange.trim().isNotEmpty)
-        ? exchange.trim()
-        : ApiKeys.egyptExchange;
-
     final params = <String, String>{
-      'exchange': safeExchange,
+      'exchange': ApiKeys.egyptExchange,
+      'country': ApiKeys.defaultCountry,
     };
 
-    if (symbol != null && symbol.trim().isNotEmpty) {
-      params['symbol'] = symbol.trim();
-    } else if (symbols != null && symbols.trim().isNotEmpty) {
-      params['symbol'] = symbols.trim();
+    final rawSym = (symbol != null && symbol.trim().isNotEmpty)
+        ? symbol.trim()
+        : (symbols != null ? symbols.trim() : '');
+    if (rawSym.isNotEmpty) {
+      final egxOnly = rawSym
+          .split(',')
+          .map((s) => s.trim())
+          .where((s) => EgxSymbol.isEgxIndex(s))
+          .map(EgxSymbol.qualify)
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (egxOnly.isNotEmpty) {
+        params['symbol'] = egxOnly.join(',');
+      }
     }
 
     return _build('indices_latest', params);
-  }
-
-  /// ✅ Indices List - Always filtered by exchange=EGX & country=egypt
-  static String indicesList({String? country, String? exchange}) {
-    final safeCountry = (country == null || country.trim().isEmpty)
-        ? ApiKeys.defaultCountry
-        : country.trim();
-
-    final safeExchange = (exchange != null && exchange.trim().isNotEmpty)
-        ? exchange.trim()
-        : ApiKeys.egyptExchange;
-
-    return _build('indices', {
-      'country': safeCountry,
-      'exchange': safeExchange,
-    });
   }
 
   /// ✅ Stocks & REITs Latest / Advance
@@ -89,7 +99,9 @@ class ApiEndpoints {
     // Specific symbol(s) quote
     if (symbol != null && symbol.trim().isNotEmpty) {
       final params = <String, String>{
-        'symbol': symbol.trim(),
+        'symbol': EgxSymbol.qualifyList(symbol),
+        'exchange': safeExchange,
+        'country': safeCountry,
         'period': '1d',
         if (getProfile) 'get_profile': '1',
       };
@@ -199,54 +211,24 @@ class ApiEndpoints {
     int length = 300,
     bool isIndex = false,
   }) {
-    final cleanSymbol = symbol.trim().replaceFirst(RegExp(r'^(EGX|egx):'), '');
     final safePeriod = _sanitizeHistoryPeriod(period);
-    final sym = cleanSymbol.isNotEmpty ? cleanSymbol : symbol.trim();
     return _build('history', {
-      'symbol': isIndex ? '${ApiKeys.egyptExchange}:$sym' : sym,
+      ..._symbolParams(symbol, isIndex: isIndex),
       'period': safePeriod,
       'length': length.toString(),
-      if (isIndex) 'type': 'index',
     });
   }
 
   static String indicators({required String symbol, bool isIndex = false}) {
-    final cleanSymbol = symbol.trim().replaceFirst(RegExp(r'^(EGX|egx):'), '');
-    final sym = cleanSymbol.isNotEmpty ? cleanSymbol : symbol.trim();
-    return _build('indicators', {
-      'symbol': isIndex ? '${ApiKeys.egyptExchange}:$sym' : sym,
-      if (isIndex) 'type': 'index',
-    });
+    return _build('indicators', _symbolParams(symbol, isIndex: isIndex));
   }
 
   static String performance({required String symbol, bool isIndex = false}) {
-    final cleanSymbol = symbol.trim().replaceFirst(RegExp(r'^(EGX|egx):'), '');
-    final sym = cleanSymbol.isNotEmpty ? cleanSymbol : symbol.trim();
-    return _build('performance', {
-      'symbol': isIndex ? '${ApiKeys.egyptExchange}:$sym' : sym,
-      if (isIndex) 'type': 'index',
-    });
+    return _build('performance', _symbolParams(symbol, isIndex: isIndex));
   }
 
   static String profile({required String symbol}) {
-    final cleanSymbol = symbol.trim().replaceFirst(RegExp(r'^(EGX|egx):'), '');
-    return _build('profile', {
-      'symbol': cleanSymbol.isNotEmpty ? cleanSymbol : symbol.trim(),
-    });
-  }
-
-  /// ✅ Company Profile - endpoints: get_profile / profile
-  static String getProfile({required String symbol}) {
-    final cleanSymbol = symbol.trim().replaceFirst(RegExp(r'^(EGX|egx):'), '');
-    final sym = cleanSymbol.isNotEmpty ? cleanSymbol : symbol.trim();
-    final endpointKey = ApiKeys.endpoints.containsKey('get_profile')
-        ? 'get_profile'
-        : (ApiKeys.endpoints.containsKey('profile') ? 'profile' : 'get_profile');
-    return _build(endpointKey, {
-      'symbol': sym,
-      'get_profile': '1',
-      'merge': 'latest,profile',
-    });
+    return _build('profile', _symbolParams(symbol));
   }
 
   /// ✅ Pivot Points (الدعم والمقاومة للأسهم) - endpoint: pivot_points
@@ -255,8 +237,6 @@ class ApiEndpoints {
     String period = '1d',
     bool isIndex = false,
   }) {
-    final cleanSymbol = symbol.trim().replaceFirst(RegExp(r'^(EGX|egx):'), '');
-    final sym = cleanSymbol.isNotEmpty ? cleanSymbol : symbol.trim();
     final endpointKey = ApiKeys.endpoints.containsKey('pivot_points')
         ? 'pivot_points'
         : (ApiKeys.endpoints.containsKey('pivot')
@@ -265,46 +245,29 @@ class ApiEndpoints {
                 ? 'support_resistance'
                 : 'pivot_points'));
     return _build(endpointKey, {
-      'symbol': isIndex ? '${ApiKeys.egyptExchange}:$sym' : sym,
+      ..._symbolParams(symbol, isIndex: isIndex),
       'period': period,
-      if (isIndex) 'type': 'index',
-    });
-  }
-
-  static String dividend({required String symbol}) {
-    return _build('dividend', {
-      'symbol': symbol.trim(),
     });
   }
 
   static String forecast({required String symbol}) {
-    return _build('forecast', {
-      'symbol': symbol.trim(),
-    });
+    return _build('forecast', _symbolParams(symbol));
   }
 
   static String statistics({required String symbol}) {
-    return _build('statistics', {
-      'symbol': symbol.trim(),
-    });
+    return _build('statistics', _symbolParams(symbol));
   }
 
   static String balanceSheet({required String symbol}) {
-    return _build('balance_sheet', {
-      'symbol': symbol.trim(),
-    });
+    return _build('balance_sheet', _symbolParams(symbol));
   }
 
   static String incomeStatements({required String symbol}) {
-    return _build('income_statements', {
-      'symbol': symbol.trim(),
-    });
+    return _build('income_statements', _symbolParams(symbol));
   }
 
   static String cashFlow({required String symbol}) {
-    return _build('cash_flow', {
-      'symbol': symbol.trim(),
-    });
+    return _build('cash_flow', _symbolParams(symbol));
   }
 
   /// ✅ Currency Converter via Smart Forex Gateway

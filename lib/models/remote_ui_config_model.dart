@@ -326,7 +326,9 @@ class RemoteUiConfigModel {
       almurakibToken: json['almurakib_token']?.toString() ?? json['api_token']?.toString(),
       fcsApiKey: json['fcs_api_key']?.toString() ?? json['api_key']?.toString(),
       translationUrl: json['translation_url']?.toString() ?? json['arabic_names_url']?.toString(),
-      liveSocketKey: json['livesocket_key']?.toString() ?? json['socket_key']?.toString(),
+      liveSocketKey: json['live_socket_key']?.toString() ??
+          json['livesocket_key']?.toString() ??
+          json['socket_key']?.toString(),
       stockTranslations: json['stock_translations'] is Map
           ? Map<String, dynamic>.from(json['stock_translations'] as Map)
           : null,

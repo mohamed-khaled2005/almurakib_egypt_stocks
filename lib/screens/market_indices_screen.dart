@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../core/models/market_index_model.dart';
 import '../core/models/stock_model.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/services/translation_service.dart';
 import '../core/utils/constants.dart';
@@ -74,6 +76,7 @@ class _MarketIndicesScreenState extends State<MarketIndicesScreen> {
   final TextEditingController _searchController = TextEditingController();
   _IndexFilterType _filterType = _IndexFilterType.all;
   _IndexSortType _sortType = _IndexSortType.nameAsc;
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
@@ -81,13 +84,25 @@ class _MarketIndicesScreenState extends State<MarketIndicesScreen> {
     _searchController.addListener(() {
       if (mounted) setState(() {});
     });
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _load();
   }
 
   @override
   void dispose() {
+    _socketSub?.cancel();
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted || _allStocks.isEmpty) return;
+    final nextStocks = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(nextStocks, _allStocks)) {
+      setState(() {
+        _allStocks = nextStocks;
+      });
+    }
   }
 
   Future<void> _load({bool forceRefresh = false}) async {
@@ -118,7 +133,7 @@ class _MarketIndicesScreenState extends State<MarketIndicesScreen> {
 
       setState(() {
         _allIndices = updatedList;
-        _allStocks = apiStocks;
+        _allStocks = StockService.mergeLatestSocketQuotes(apiStocks);
         _loading = false;
       });
     } catch (_) {

@@ -1,8 +1,11 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+import 'package:flutter/material.dart';
 
 import '../core/models/stock_model.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
 import '../core/services/stock_service.dart';
+import '../services/push_notification_service.dart';
 import '../widgets/chevron_right_icon.dart';
 import '../widgets/stock_logo_widget.dart';
 
@@ -18,14 +21,32 @@ class PriceAlertsScreen extends StatefulWidget {
 class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
   List<StockModel> _allStocks = [];
   bool _loadingStocks = false;
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
     super.initState();
+    _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadStocks();
     if (widget.preselectedStock != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _openCreateAlert(preselected: widget.preselectedStock);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _socketSub?.cancel();
+    super.dispose();
+  }
+
+  void _onLiveQuote(LivePriceUpdate update) {
+    if (!mounted || _allStocks.isEmpty) return;
+    final next = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(next, _allStocks)) {
+      setState(() {
+        _allStocks = next;
       });
     }
   }
@@ -614,6 +635,7 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
   late String _initialPrice;
 
   bool _isSaving = false;
+  StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
@@ -622,6 +644,9 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
     if (alert != null) {
       _selectedStock = widget.preselectedStock ??
           _findStockInList(alert.symbol, widget.allStocks);
+      if (_selectedStock != null) {
+        _selectedStock = StockService.mergeLatestSocketQuote(_selectedStock!);
+      }
       _direction = alert.direction;
       _priceController = TextEditingController(
         text: alert.targetPrice.toStringAsFixed(2),
@@ -629,6 +654,9 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
     } else {
       _selectedStock = widget.preselectedStock ??
           (widget.allStocks.isNotEmpty ? widget.allStocks.first : null);
+      if (_selectedStock != null) {
+        _selectedStock = StockService.mergeLatestSocketQuote(_selectedStock!);
+      }
       _direction = AlertDirection.below;
       _priceController = TextEditingController(
         text: _selectedStock != null
@@ -640,6 +668,15 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
     _initialDirection = _direction;
     _initialPrice = _priceController.text.trim();
     _priceController.addListener(() => setState(() {}));
+    _socketSub = LiveSocketService.instance.priceStream.listen((update) {
+      if (!mounted || _selectedStock == null) return;
+      if (_selectedStock!.canUseWebSocket &&
+          _selectedStock!.matchesSymbol(update.symbol)) {
+        setState(() {
+          _selectedStock = _selectedStock!.applyLiveUpdate(update);
+        });
+      }
+    });
   }
 
   static StockModel? _findStockInList(
@@ -658,6 +695,7 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
 
   @override
   void dispose() {
+    _socketSub?.cancel();
     _priceController.dispose();
     super.dispose();
   }
@@ -1001,6 +1039,11 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
     }
 
     setState(() => _isSaving = true);
+
+    try {
+      await PushNotificationService.instance.requestNotificationPermission();
+      await PushNotificationService.instance.initialize();
+    } catch (_) {}
 
     if (widget.alert != null) {
       await PriceAlertsService.instance.updateAlert(

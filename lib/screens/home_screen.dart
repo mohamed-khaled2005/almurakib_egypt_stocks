@@ -81,55 +81,53 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _onLiveQuote(LiveQuoteUpdate update) {
     if (!mounted) return;
-    bool changed = false;
+    final nextAll = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    final nextGainers = StockService.mergeSocketUpdateIntoList(_gainers, update);
+    final nextLosers = StockService.mergeSocketUpdateIntoList(_losers, update);
+    final nextFavs =
+        StockService.mergeSocketUpdateIntoList(_favoriteStocks, update);
 
-    for (int i = 0; i < _gainers.length; i++) {
-      if (_gainers[i].canUseWebSocket &&
-          (_gainers[i].symbol == update.symbol ||
-              _gainers[i].id == update.symbol ||
-              _gainers[i].symbol.endsWith(':${update.symbol}'))) {
-        _gainers[i] = _gainers[i].applyLiveUpdate(update);
-        changed = true;
-      }
-    }
+    final allChanged = !identical(nextAll, _allStocks);
+    final gainersChanged = !identical(nextGainers, _gainers);
+    final losersChanged = !identical(nextLosers, _losers);
+    final favsChanged = !identical(nextFavs, _favoriteStocks);
 
-    for (int i = 0; i < _losers.length; i++) {
-      if (_losers[i].canUseWebSocket &&
-          (_losers[i].symbol == update.symbol ||
-              _losers[i].id == update.symbol ||
-              _losers[i].symbol.endsWith(':${update.symbol}'))) {
-        _losers[i] = _losers[i].applyLiveUpdate(update);
-        changed = true;
-      }
-    }
-
-    for (int i = 0; i < _favoriteStocks.length; i++) {
-      if (_favoriteStocks[i].canUseWebSocket &&
-          (_favoriteStocks[i].symbol == update.symbol ||
-              _favoriteStocks[i].id == update.symbol ||
-              _favoriteStocks[i].symbol.endsWith(':${update.symbol}'))) {
-        _favoriteStocks[i] = _favoriteStocks[i].applyLiveUpdate(update);
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      setState(() {});
+    if (allChanged || gainersChanged || losersChanged || favsChanged) {
+      setState(() {
+        if (allChanged) _allStocks = nextAll;
+        if (gainersChanged) _gainers = nextGainers;
+        if (losersChanged) _losers = nextLosers;
+        if (favsChanged) _favoriteStocks = nextFavs;
+      });
     }
   }
 
   Future<void> _loadFavorites() async {
     try {
+      final cached = StockService.cachedStocks;
+      if (_loading &&
+          _allStocks.isEmpty &&
+          (cached == null || cached.isEmpty)) {
+        return;
+      }
+
       final favoriteSymbols = await FavoritesService.getFavorites();
       if (favoriteSymbols.isEmpty) {
         if (mounted) setState(() => _favoriteStocks = []);
         return;
       }
 
-      var favStocks = await StockService.getBySymbols(
-        favoriteSymbols.take(4).toList(),
+      final targetSymbols = favoriteSymbols.take(4).toList();
+      final resolved = _matchFavoritesFromList(
+        targetSymbols,
+        _allStocks.isNotEmpty ? _allStocks : (cached ?? const <StockModel>[]),
       );
-      favStocks = await StockService.attachArabicNames(favStocks);
+      List<StockModel> favStocks;
+      if (resolved.length == targetSymbols.length) {
+        favStocks = StockService.mergeLatestSocketQuotes(resolved);
+      } else {
+        favStocks = await StockService.getBySymbols(targetSymbols);
+      }
 
       if (mounted) {
         setState(() => _favoriteStocks = favStocks);
@@ -137,16 +135,36 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {}
   }
 
-  Future<void> _loadData() async {
+  List<StockModel> _matchFavoritesFromList(
+    List<String> targetSymbols,
+    List<StockModel> source,
+  ) {
+    if (source.isEmpty || targetSymbols.isEmpty) return <StockModel>[];
+    final result = <StockModel>[];
+    for (final sym in targetSymbols) {
+      for (final stock in source) {
+        if (stock.matchesSymbol(sym)) {
+          result.add(StockService.mergeLatestSocketQuote(stock));
+          break;
+        }
+      }
+    }
+    return result;
+  }
+
+  Future<void> _loadData({bool forceRefresh = false}) async {
     setState(() {
       _loading = true;
       _error = null;
     });
 
     try {
-      final indicesFuture = StockService.getMarketIndices(forceRefresh: true);
-      final allStocksFuture =
-          StockService.getStocksList(perPage: 500, page: 1, forceRefresh: true);
+      final indicesFuture = StockService.getMarketIndices(forceRefresh: forceRefresh);
+      final allStocksFuture = StockService.getStocksList(
+        perPage: 500,
+        page: 1,
+        forceRefresh: forceRefresh,
+      );
       final favFuture = FavoritesService.getFavorites();
 
       final results = await Future.wait([
@@ -157,7 +175,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
       var indices = results[0] as List<MarketIndexModel>;
       var allStocks = results[1] as List<StockModel>;
-      final favSymbols = (results[2] as List<String>).toSet();
+      final favSymbols = results[2] as List<String>;
 
       // Separate gainers and losers (price > 0 to avoid zero-price anomalies)
       final gainers = allStocks.where((s) => s.price > 0 && s.changePercent > 0).toList()
@@ -167,10 +185,17 @@ class _HomeScreenState extends State<HomeScreen> {
 
       List<StockModel> favStocks = [];
       if (favSymbols.isNotEmpty) {
-        favStocks = await StockService.getBySymbols(
-          favSymbols.take(4).toList(),
-        );
-        favStocks = await StockService.attachArabicNames(favStocks);
+        final topFavs = favSymbols.take(4).toList();
+        favStocks = StockService.resolveCachedSymbols(topFavs);
+        if (favStocks.length < topFavs.length) {
+          favStocks = _matchFavoritesFromList(topFavs, allStocks);
+        }
+        if (favStocks.length < topFavs.length) {
+          favStocks = await StockService.getBySymbols(
+            topFavs,
+            forceRefresh: forceRefresh,
+          );
+        }
       }
 
       if (!mounted) return;
@@ -252,7 +277,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(height: 12),
             ElevatedButton(
-              onPressed: _loadData,
+              onPressed: () => _loadData(forceRefresh: true),
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFFC1121F),
                 foregroundColor: Colors.white,
@@ -301,7 +326,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return RefreshIndicator(
       color: const Color(0xFFC1121F),
-      onRefresh: _loadData,
+      onRefresh: () => _loadData(forceRefresh: true),
       child: ListView(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         children: [

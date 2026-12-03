@@ -56,6 +56,7 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
 
   final Map<String, String> _searchIndexCache = {};
   StreamSubscription<LiveQuoteUpdate>? _socketSub;
+  VoidCallback? _favListener;
 
   @override
   void initState() {
@@ -63,12 +64,22 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
     _searchController.addListener(_onSearchChanged);
     _scrollController.addListener(_onScroll);
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
+    _favListener = () {
+      if (!mounted) return;
+      setState(() {
+        _favoriteSymbols = FavoritesService.favoritesNotifier.value;
+      });
+    };
+    FavoritesService.favoritesNotifier.addListener(_favListener!);
     _loadInitial();
   }
 
   @override
   void dispose() {
     _socketSub?.cancel();
+    if (_favListener != null) {
+      FavoritesService.favoritesNotifier.removeListener(_favListener!);
+    }
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
     _searchController.removeListener(_onSearchChanged);
@@ -81,28 +92,18 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
     // CRITICAL: Only Common Stocks receive WebSocket live ticks.
     if (_selectedCategory != AssetCategory.stocks) return;
 
-    bool anyUpdated = false;
-
-    for (int i = 0; i < _allStocks.length; i++) {
-      if (_allStocks[i].canUseWebSocket &&
-          (_allStocks[i].symbol == update.symbol ||
-              _allStocks[i].id == update.symbol ||
-              _allStocks[i].symbol.endsWith(':${update.symbol}'))) {
-        _allStocks[i] = _allStocks[i].applyLiveUpdate(update);
-        anyUpdated = true;
-      }
-    }
-
-    if (anyUpdated) {
-      for (int i = 0; i < _filteredStocks.length; i++) {
-        if (_filteredStocks[i].canUseWebSocket &&
-            (_filteredStocks[i].symbol == update.symbol ||
-                _filteredStocks[i].id == update.symbol ||
-                _filteredStocks[i].symbol.endsWith(':${update.symbol}'))) {
-          _filteredStocks[i] = _filteredStocks[i].applyLiveUpdate(update);
+    final nextAll = StockService.mergeSocketUpdateIntoList(_allStocks, update);
+    if (!identical(nextAll, _allStocks)) {
+      final nextFiltered =
+          StockService.mergeSocketUpdateIntoList(_filteredStocks, update);
+      setState(() {
+        _allStocks
+          ..clear()
+          ..addAll(nextAll);
+        if (!identical(nextFiltered, _filteredStocks)) {
+          _filteredStocks = nextFiltered;
         }
-      }
-      setState(() {});
+      });
     }
   }
 
@@ -134,7 +135,7 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
       Future<List<StockModel>> dataFuture;
       switch (_selectedCategory) {
         case AssetCategory.stocks:
-          dataFuture = StockService.getStocksList(perPage: _perPage, page: 1, forceRefresh: true);
+          dataFuture = StockService.getStocksList(perPage: _perPage, page: 1);
           break;
         case AssetCategory.funds:
           dataFuture = StockService.getAssetsByCategory('funds');
@@ -150,7 +151,7 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
 
       _allStocks
         ..clear()
-        ..addAll(results[0] as List<StockModel>);
+        ..addAll(StockService.mergeLatestSocketQuotes(results[0] as List<StockModel>));
 
       _favoriteSymbols = (results[1] as List<String>).toSet();
       _hasMore = _selectedCategory == AssetCategory.stocks && _allStocks.length >= _perPage;
@@ -625,7 +626,8 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
                             }
 
                             final stock = _filteredStocks[index];
-                            final isFav = _favoriteSymbols.contains(stock.symbol);
+                            final isFav = _favoriteSymbols
+                                .any((fav) => stock.matchesSymbol(fav));
 
                             return StockListItem(
                               stock: stock,
@@ -657,7 +659,18 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
                                   MaterialPageRoute(
                                     builder: (_) => StockDetailScreen(stock: stock),
                                   ),
-                                );
+                                ).then((_) {
+                                  if (!mounted) return;
+                                  final synced = StockService.mergeLatestSocketQuotes(
+                                    _allStocks,
+                                  );
+                                  _allStocks
+                                    ..clear()
+                                    ..addAll(synced);
+                                  _favoriteSymbols =
+                                      FavoritesService.favoritesNotifier.value;
+                                  _applyFilters();
+                                });
                               },
                             );
                           },

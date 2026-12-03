@@ -1,4 +1,6 @@
-﻿class StockIndicatorModel {
+import '../utils/egx_symbol.dart';
+
+class StockIndicatorModel {
   final Map<String, IndicatorValue> indicators;
   final String overallSummary;
   final int totalBuy;
@@ -51,28 +53,36 @@
     if (clean.contains('williams')) return 'WilliamsR';
     if (clean.contains('cci')) return 'CCI14';
     if (clean.contains('atr')) return 'ATR14';
-    if (clean.contains('uo') || clean.contains('ultimate')) return 'UltimateOscillator';
+    if (clean.contains('uo') || clean.contains('ultimate'))
+      return 'UltimateOscillator';
     if (clean.contains('roc')) return 'ROC';
-    if (clean.contains('bull') || clean.contains('bear')) return 'BullBearPower';
+    if (clean.contains('bull') || clean.contains('bear'))
+      return 'BullBearPower';
     if (clean.contains('adx')) return 'ADX14';
     if (clean.contains('sar') || clean.contains('psar')) return 'ParabolicSAR';
     return k;
   }
 
-  factory StockIndicatorModel.fromJson(Map<String, dynamic> json) {
+  factory StockIndicatorModel.fromJson(
+    Map<String, dynamic> json, {
+    String? symbol,
+  }) {
     final resp = json['response'];
 
     // =========================
     // ✅ Format A: response is List<Map>
     // =========================
-    if (resp is List && resp.isNotEmpty && resp.first is Map) {
-      final first = Map<String, dynamic>.from(resp.first as Map);
+    final first = (resp is List && resp.isNotEmpty)
+        ? EgxSymbol.pickPreferred(resp, symbol: symbol)
+        : null;
 
+    if (first != null) {
       final signalMap = first['signal'] is Map
           ? Map<String, dynamic>.from(first['signal'])
           : <String, dynamic>{};
 
-      final overall = (signalMap['summary'] ?? signalMap['signal'] ?? 'Neutral').toString();
+      final overall =
+          (signalMap['summary'] ?? signalMap['signal'] ?? 'Neutral').toString();
 
       final parsed = <String, IndicatorValue>{};
       int buy = 0, sell = 0, neutral = 0;
@@ -121,7 +131,8 @@
     // =========================
     // ✅ Format B: response is Map
     // =========================
-    final response = resp is Map ? Map<String, dynamic>.from(resp) : <String, dynamic>{};
+    final response =
+        resp is Map ? Map<String, dynamic>.from(resp) : <String, dynamic>{};
 
     final indicatorsData = response['indicators'] is Map
         ? Map<String, dynamic>.from(response['indicators'] as Map)
@@ -134,7 +145,8 @@
     String overall = 'Neutral';
     final overallObj = response['overall'];
     if (overallObj is Map) {
-      overall = (overallObj['summary'] ?? overallObj['signal'] ?? 'Neutral').toString();
+      overall = (overallObj['summary'] ?? overallObj['signal'] ?? 'Neutral')
+          .toString();
     } else if (overallObj is String) {
       overall = overallObj;
     }
@@ -174,9 +186,17 @@
     return StockIndicatorModel(
       indicators: parsedIndicators,
       overallSummary: overall,
-      totalBuy: pickCount(['Total_Buy', 'total_buy', 'BUY', 'buy', 'totalBuy'], bCount),
-      totalSell: pickCount(['Total_Sell', 'total_sell', 'SELL', 'sell', 'totalSell'], sCount),
-      totalNeutral: pickCount(['Total_Neutral', 'total_neutral', 'NEUTRAL', 'neutral', 'totalNeutral'], nCount),
+      totalBuy: pickCount(
+          ['Total_Buy', 'total_buy', 'BUY', 'buy', 'totalBuy'], bCount),
+      totalSell: pickCount(
+          ['Total_Sell', 'total_sell', 'SELL', 'sell', 'totalSell'], sCount),
+      totalNeutral: pickCount([
+        'Total_Neutral',
+        'total_neutral',
+        'NEUTRAL',
+        'neutral',
+        'totalNeutral'
+      ], nCount),
     );
   }
 

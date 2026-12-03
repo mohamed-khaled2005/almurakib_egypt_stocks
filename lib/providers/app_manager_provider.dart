@@ -13,8 +13,11 @@ import '../models/app_preferences_model.dart';
 import '../models/educational_article_model.dart';
 import '../models/managed_app_user.dart';
 import '../core/api/api_keys.dart';
+import '../core/services/live_socket_service.dart';
+import '../core/services/price_alerts_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/services/translation_service.dart';
+import '../core/utils/egx_symbol.dart';
 import '../models/manual_ad_model.dart';
 import '../models/remote_ui_config_model.dart';
 import '../services/app_manager_api_service.dart';
@@ -42,8 +45,8 @@ class AppManagerProvider with ChangeNotifier {
       'app_manager_phone_requirement_baseline_launch_count';
   static const String _popupDismissKeyPrefix = 'app_manager_popup_dismissed';
   static const int _phoneRequirementLaunchThreshold = 5;
-  static const Duration _autoRefreshInterval = Duration(seconds: 10);
-  static const Duration _minimumRefreshGap = Duration(seconds: 4);
+  static const Duration _autoRefreshInterval = Duration(minutes: 5);
+  static const Duration _minimumRefreshGap = Duration(seconds: 30);
 
   bool _initialized = false;
   bool _isBusy = false;
@@ -178,7 +181,10 @@ class AppManagerProvider with ChangeNotifier {
         settings: null,
       );
 
-      FavoritesService.bindSyncHandler((favorites) => syncFavoriteStocks(favorites));
+      FavoritesService.bindSyncHandler(
+          (favorites) => syncFavoriteStocks(favorites));
+      PriceAlertsService.bindRemoteSyncHandler(
+          (serialized) => syncPriceAlertsToServer(serialized));
 
       if (_token != null && _token!.isNotEmpty) {
         try {
@@ -644,30 +650,42 @@ class AppManagerProvider with ChangeNotifier {
       _hasLoadedRemoteUiConfig = true;
 
       // Configure dynamic keys if provided by manager
-      if (_remoteUiConfig.almurakibBaseUrl != null && _remoteUiConfig.almurakibBaseUrl!.isNotEmpty) {
+      if (_remoteUiConfig.almurakibBaseUrl != null &&
+          _remoteUiConfig.almurakibBaseUrl!.isNotEmpty) {
         ApiKeys.setAlmurakibBaseUrl(_remoteUiConfig.almurakibBaseUrl);
       }
-      if (_remoteUiConfig.almurakibToken != null && _remoteUiConfig.almurakibToken!.isNotEmpty) {
+      if (_remoteUiConfig.almurakibToken != null &&
+          _remoteUiConfig.almurakibToken!.isNotEmpty) {
         ApiKeys.setAlmurakibToken(_remoteUiConfig.almurakibToken);
       }
-      if (_remoteUiConfig.fcsApiKey != null && _remoteUiConfig.fcsApiKey!.isNotEmpty) {
+      if (_remoteUiConfig.fcsApiKey != null &&
+          _remoteUiConfig.fcsApiKey!.isNotEmpty) {
         ApiKeys.setFcsApiKey(_remoteUiConfig.fcsApiKey);
       }
-      if (_remoteUiConfig.liveSocketKey != null && _remoteUiConfig.liveSocketKey!.isNotEmpty) {
-        ApiKeys.setLiveSocketKey(_remoteUiConfig.liveSocketKey);
+      if (_remoteUiConfig.liveSocketKey != null &&
+          _remoteUiConfig.liveSocketKey!.isNotEmpty) {
+        LiveSocketService.instance.reconnectWithUpdatedKey(
+          _remoteUiConfig.liveSocketKey,
+        );
       }
-      if (_remoteUiConfig.translationUrl != null && _remoteUiConfig.translationUrl!.isNotEmpty) {
+      if (_remoteUiConfig.translationUrl != null &&
+          _remoteUiConfig.translationUrl!.isNotEmpty) {
         ApiKeys.setTranslationUrl(_remoteUiConfig.translationUrl);
       }
-      if (_remoteUiConfig.stockTranslations != null || _remoteUiConfig.blockedSymbols.isNotEmpty || _remoteUiConfig.managedIndices.isNotEmpty) {
+      if (_remoteUiConfig.stockTranslations != null ||
+          _remoteUiConfig.blockedSymbols.isNotEmpty ||
+          _remoteUiConfig.managedIndices.isNotEmpty) {
+        final prevVersion = TranslationService.catalogVersion;
         await TranslationService.applyManagerTranslations(
           _remoteUiConfig.stockTranslations ?? <String, dynamic>{},
           blocked: _remoteUiConfig.blockedSymbols,
           managedIndices: _remoteUiConfig.managedIndices,
           replaceCatalog: false,
         );
-        StockService.clearIndicesCache();
-        StockService.clearStocksCache();
+        if (TranslationService.catalogVersion != prevVersion) {
+          StockService.clearIndicesCache();
+          StockService.clearStocksCache();
+        }
       }
       await TranslationService.syncWithManager(
         force: !TranslationService.hasManagedStocks,
@@ -765,38 +783,98 @@ class AppManagerProvider with ChangeNotifier {
     }
   }
 
-  Future<void> syncPushToken() async {
-    if (!isAuthenticated) {
-      return;
-    }
+  String? _lastSyncedPushToken;
+  bool? _lastSyncedPushAuth;
 
+  Future<void> syncPushToken({bool force = false}) async {
     try {
       final pushToken = await PushNotificationService.instance.getToken();
       if (pushToken == null || pushToken.trim().isEmpty) {
         return;
       }
-      await registerPushToken(pushToken);
+      await registerPushToken(pushToken, force: force);
     } catch (_) {
       // Non-blocking path.
     }
   }
 
-  Future<void> registerPushToken(String pushToken) async {
-    if (!isAuthenticated || pushToken.trim().isEmpty) {
+  Future<void> registerPushToken(String pushToken, {bool force = false}) async {
+    final cleaned = pushToken.trim();
+    if (cleaned.isEmpty) {
+      return;
+    }
+
+    if (!force &&
+        _lastSyncedPushToken == cleaned &&
+        _lastSyncedPushAuth == isAuthenticated) {
       return;
     }
 
     try {
-      await _api.registerPushToken(
-        token: _token!,
-        platform: _platformName(),
-        pushToken: pushToken.trim(),
-        provider: 'fcm',
-        deviceId: _deviceId,
-      );
+      if (isAuthenticated) {
+        await _api.registerPushToken(
+          token: _token!,
+          platform: _platformName(),
+          pushToken: cleaned,
+          provider: 'fcm',
+          deviceId: _deviceId,
+        );
+      } else {
+        await _api.registerGuestPushToken(
+          platform: _platformName(),
+          pushToken: cleaned,
+          provider: 'fcm',
+          deviceId: _deviceId,
+        );
+      }
+      _lastSyncedPushToken = cleaned;
+      _lastSyncedPushAuth = isAuthenticated;
+      unawaited(PriceAlertsService.instance.syncWithRemote());
     } catch (_) {
       // Non-blocking path.
     }
+  }
+
+  Future<String> _ensureDeviceId() async {
+    if (_deviceId != null && _deviceId!.trim().isNotEmpty) {
+      return _deviceId!.trim();
+    }
+    final prefs = await SharedPreferences.getInstance();
+    var id = prefs.getString(_deviceIdKey);
+    if (id == null || id.trim().isEmpty) {
+      id = _generateDeviceId();
+      await prefs.setString(_deviceIdKey, id);
+    }
+    _deviceId = id;
+    return id;
+  }
+
+  Future<List<Map<String, dynamic>>> syncPriceAlertsToServer(
+    List<Map<String, dynamic>> serializedAlerts,
+  ) async {
+    final deviceId = await _ensureDeviceId();
+    final platform = _platformName();
+    String? pushToken;
+    try {
+      pushToken = await PushNotificationService.instance
+          .getToken()
+          .timeout(const Duration(seconds: 4), onTimeout: () => null);
+    } catch (_) {}
+
+    final remoteAlerts = await _api.syncPriceAlerts(
+      deviceId: deviceId,
+      platform: platform,
+      alerts: serializedAlerts,
+      pushToken: pushToken,
+      token: _token,
+    );
+
+    if (pushToken != null && pushToken.trim().isNotEmpty) {
+      _lastSyncedPushToken = pushToken.trim();
+      _lastSyncedPushAuth = isAuthenticated;
+    }
+
+    return remoteAlerts;
   }
 
   Future<void> startSessionIfNeeded({bool forceRestart = false}) async {
@@ -1140,7 +1218,7 @@ class AppManagerProvider with ChangeNotifier {
 
   List<String> _normalizeFavoriteItems(List<String> items) {
     return items
-        .map((item) => item.trim().toUpperCase())
+        .map((item) => EgxSymbol.qualify(item))
         .where((item) => item.isNotEmpty)
         .toSet()
         .toList()

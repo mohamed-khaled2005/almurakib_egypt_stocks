@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import 'core/utils/constants.dart';
 import 'providers/app_manager_provider.dart';
 import 'screens/splash_screen.dart';
+import 'services/background_price_alerts_worker.dart';
 import 'services/push_notification_service.dart';
 import 'utils/app_manager_config.dart';
 import 'utils/app_lifecycle_refresh.dart';
@@ -35,6 +36,7 @@ Future<void> main() async {
     value: AppManagerConfig.appSlug,
   );
   PushNotificationService.registerBackgroundHandler();
+  await BackgroundPriceAlertsWorker.ensureInitialized();
 
   await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
     DeviceOrientation.portraitUp,

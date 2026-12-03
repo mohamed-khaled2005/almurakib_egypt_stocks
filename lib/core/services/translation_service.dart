@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/api_keys.dart';
+import '../utils/egx_symbol.dart';
 
 class ManagedIndexData {
   final String symbol;
@@ -176,11 +177,13 @@ class TranslationService {
 
   /// يمنع تعدد الطلبات بنفس الوقت
   static Future<StockTranslations?>? _inFlight;
+  static Future<void>? _syncInFlight;
 
   static bool isTranslationAvailable = false;
 
   static int catalogVersion = 0;
   static DateTime? _lastSyncAt;
+  static String _lastAppliedConfigSignature = '';
   static final Set<String> _blockedSymbols = <String>{};
   static final Set<String> _allowedStockSymbols = <String>{};
   static List<ManagedIndexData> _managedIndicesList = <ManagedIndexData>[];
@@ -250,8 +253,10 @@ class TranslationService {
     return false;
   }
 
-  /// فحص إذا كان المؤشر مسموحاً به
+  /// فحص إذا كان المؤشر مسموحاً به (مؤشرات البورصة المصرية EGX فقط)
   static bool isIndexAllowed(String ticker) {
+    if (!EgxSymbol.isEgxIndex(ticker)) return false;
+    if (isBlocked(ticker)) return false;
     if (_managedIndicesList.isEmpty) return true;
     return _managedIndicesList.any((m) => matchIndexSymbols(m.symbol, ticker));
   }
@@ -348,11 +353,28 @@ class TranslationService {
   static Future<void> syncWithManager({bool force = false}) async {
     if (!force &&
         _lastSyncAt != null &&
-        DateTime.now().difference(_lastSyncAt!) < const Duration(seconds: 25) &&
+        DateTime.now().difference(_lastSyncAt!) < const Duration(minutes: 5) &&
         _allowedStockSymbols.isNotEmpty) {
       return;
     }
 
+    final existing = _syncInFlight;
+    if (existing != null) {
+      return existing;
+    }
+
+    final future = _syncWithManagerInternal();
+    _syncInFlight = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_syncInFlight, future)) {
+        _syncInFlight = null;
+      }
+    }
+  }
+
+  static Future<void> _syncWithManagerInternal() async {
     try {
       // 1. Primary source: dedicated Manager stocks catalog & translations endpoint
       // This returns ALL active stocks/REITs/funds/indices (even untranslated ones).
@@ -461,7 +483,7 @@ class TranslationService {
             _managedIndicesList = decoded
                 .whereType<Map>()
                 .map((e) => ManagedIndexData.fromJson(Map<String, dynamic>.from(e)))
-                .where((e) => e.symbol.isNotEmpty)
+                .where((e) => e.symbol.isNotEmpty && EgxSymbol.isEgxIndex(e.symbol))
                 .toList();
           }
         } catch (_) {}
@@ -471,6 +493,7 @@ class TranslationService {
         final cachedIndices = prefs.getStringList(_indicesPrefsKey);
         if (cachedIndices != null && cachedIndices.isNotEmpty) {
           _managedIndicesList = cachedIndices
+              .where((s) => EgxSymbol.isEgxIndex(s))
               .map((s) => ManagedIndexData(symbol: s, nameEn: s, nameAr: ''))
               .toList();
         }
@@ -558,7 +581,7 @@ class TranslationService {
     if (managedIndices != null) {
       _managedIndicesList = managedIndices
           .map((m) => ManagedIndexData.fromJson(m))
-          .where((m) => m.symbol.isNotEmpty)
+          .where((m) => m.symbol.isNotEmpty && EgxSymbol.isEgxIndex(m.symbol))
           .toList();
       try {
         final encoded = jsonEncode(
@@ -618,7 +641,16 @@ class TranslationService {
       }
     }
 
-    catalogVersion++;
+    final nextBlocked = _blockedSymbols.toList()..sort();
+    final nextIndices = _managedIndicesList
+        .map((m) => '${m.symbol}:${m.nameAr}:${m.nameEn}')
+        .toList();
+    final nextSignature =
+        '${nextBlocked.join(',')}|${nextIndices.join(',')}|${map.length}|${_allowedStockSymbols.length}';
+    if (nextSignature != _lastAppliedConfigSignature) {
+      _lastAppliedConfigSignature = nextSignature;
+      catalogVersion++;
+    }
 
     if (map.isNotEmpty) {
       _cache = StockTranslations(map);

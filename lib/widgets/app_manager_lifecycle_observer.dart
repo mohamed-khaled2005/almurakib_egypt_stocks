@@ -3,10 +3,12 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/services/favorites_service.dart';
+import '../core/services/price_alerts_service.dart';
+import '../core/utils/egx_symbol.dart';
 import '../providers/app_manager_provider.dart';
+import '../screens/notifications_screen.dart';
 import '../services/push_notification_service.dart';
 
 class AppManagerLifecycleObserver extends StatefulWidget {
@@ -55,9 +57,14 @@ class _AppManagerLifecycleObserverState
     }
 
     if (state == AppLifecycleState.resumed) {
-      manager.startSessionIfNeeded(forceRestart: true);
+      manager.startSessionIfNeeded();
       manager.startAutoRefresh();
-      manager.refreshManagedContent(force: true);
+      manager.refreshManagedContent(force: false);
+      unawaited(PriceAlertsService.instance.reloadFromStorage());
+      unawaited(PriceAlertsService.instance.syncWithRemote());
+      unawaited(NotificationsScreen.syncUnreadCountFromStorage());
+      unawaited(PushNotificationService.instance.syncDefaultTopicsIfNeeded());
+      unawaited(manager.syncPushToken());
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.detached) {
@@ -95,14 +102,7 @@ class _AppManagerLifecycleObserverState
 
   Future<void> _bootstrapPushToken(AppManagerProvider manager) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final onboardingCompleted =
-          prefs.getBool('onboarding_completed') ?? false;
-      if (!onboardingCompleted) {
-        return;
-      }
-
-      await Future<void>.delayed(const Duration(milliseconds: 900));
+      await Future<void>.delayed(const Duration(milliseconds: 600));
       if (!mounted) {
         return;
       }
@@ -115,17 +115,12 @@ class _AppManagerLifecycleObserverState
 
   Future<void> _bindPushToken(AppManagerProvider manager) async {
     try {
-      await PushNotificationService.instance.initialize().timeout(
-            const Duration(seconds: 6),
-          );
+      await PushNotificationService.instance.initialize();
       if (!mounted) {
         return;
       }
 
-      final token = await PushNotificationService.instance.getToken().timeout(
-            const Duration(seconds: 4),
-            onTimeout: () => null,
-          );
+      final token = await PushNotificationService.instance.getToken();
       if (token != null && token.isNotEmpty) {
         await manager.registerPushToken(token);
       }
@@ -136,7 +131,7 @@ class _AppManagerLifecycleObserverState
         if (kDebugMode && newToken.trim().isNotEmpty) {
           debugPrint('FCM Token refreshed: $newToken');
         }
-        manager.registerPushToken(newToken);
+        manager.registerPushToken(newToken, force: true);
       });
     } catch (_) {
       // Notification bootstrap should not block the app.
@@ -209,8 +204,10 @@ class _AppManagerLifecycleObserverState
   }
 
   String _signature(Iterable<String> values) {
-    final sorted = values.map((item) => item.trim().toUpperCase()).toList()
-      ..sort();
+    // Qualify before comparing so a bare `COMI` from the server and a local
+    // `EGX:COMI` are treated as the same favorite instead of triggering a
+    // needless remote/local overwrite on every startup.
+    final sorted = values.map(EgxSymbol.qualify).toList()..sort();
     return sorted.join('|');
   }
 }

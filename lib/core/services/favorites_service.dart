@@ -1,6 +1,8 @@
 ﻿import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../utils/egx_symbol.dart';
+
 class FavoritesService {
   static const String _key = 'favorite_stocks';
   static Future<void> Function(Set<String> favorites)? _syncHandler;
@@ -23,7 +25,7 @@ class FavoritesService {
     _syncHandler = handler;
   }
 
-  static String _norm(String s) => s.trim().toUpperCase();
+  static String _norm(String s) => EgxSymbol.qualify(s);
 
   static bool _sameSymbols(Set<String> a, Set<String> b) {
     if (identical(a, b)) return true;

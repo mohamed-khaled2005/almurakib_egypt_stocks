@@ -1,11 +1,47 @@
+import 'dart:async';
+
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../core/services/price_alerts_service.dart';
+import '../screens/notifications_screen.dart';
+import '../utils/app_manager_config.dart';
+
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  await Firebase.initializeApp();
+  try {
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp();
+    }
+  } catch (_) {}
+
+  await PushNotificationService.handleBackgroundRemoteMessage(message);
+}
+
+class ParsedPushPayload {
+  final String id;
+  final String? alertId;
+  final String title;
+  final String body;
+  final String symbol;
+  final String stockName;
+  final double changePercent;
+  final bool isGain;
+  final int? displayTimeoutSeconds;
+
+  const ParsedPushPayload({
+    required this.id,
+    this.alertId,
+    required this.title,
+    required this.body,
+    required this.symbol,
+    required this.stockName,
+    required this.changePercent,
+    required this.isGain,
+    this.displayTimeoutSeconds,
+  });
 }
 
 class PushNotificationService {
@@ -16,24 +52,130 @@ class PushNotificationService {
     'default_channel',
     'General Notifications',
     description: 'General app notifications',
-    importance: Importance.high,
+    importance: Importance.max,
     playSound: true,
+    enableVibration: true,
+    enableLights: true,
   );
 
   static final PushNotificationService instance = PushNotificationService._();
 
-  final FirebaseMessaging _messaging = FirebaseMessaging.instance;
+  FirebaseMessaging get _messaging => FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _localNotifications =
       FlutterLocalNotificationsPlugin();
+  final StreamController<Map<String, dynamic>> _openedController =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   bool _initialized = false;
   bool _listenersBound = false;
   bool _localNotificationsReady = false;
+  bool _topicsSubscribed = false;
   String? _cachedToken;
   Future<void>? _initializationFuture;
 
+  Stream<Map<String, dynamic>> get onNotificationOpened =>
+      _openedController.stream;
+
   static void registerBackgroundHandler() {
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  }
+
+  /// Determines whether a background/terminated FCM message must be surfaced
+  /// via local notifications (true for data-only messages where the OS does
+  /// not auto-render a system tray alert).
+  static bool shouldShowBackgroundLocalNotification({
+    required bool hasNotificationBlock,
+    required String title,
+    required String body,
+  }) {
+    if (hasNotificationBlock) return false;
+    return title.trim().isNotEmpty || body.trim().isNotEmpty;
+  }
+
+  static ParsedPushPayload parseRemoteMessage(RemoteMessage message) {
+    final data = message.data;
+    final title = (message.notification?.title ?? data['title'] ?? '')
+        .toString()
+        .trim();
+    final body =
+        (message.notification?.body ?? data['body'] ?? '').toString().trim();
+    final symbol =
+        (data['symbol'] ?? data['ticker'] ?? 'EGX:EGX30').toString().trim();
+    final stockName =
+        (data['stock_name'] ?? data['name'] ?? symbol).toString().trim();
+    final changePercent =
+        double.tryParse((data['change_percent'] ?? '0').toString()) ?? 0.0;
+    final timeoutRaw =
+        int.tryParse((data['display_timeout_seconds'] ?? '').toString());
+    final alertIdRaw = (data['alert_id'] ?? '').toString().trim();
+    final msgId = alertIdRaw.isNotEmpty
+        ? 'alert_$alertIdRaw'
+        : ((message.messageId ?? '').trim().isNotEmpty
+            ? message.messageId!.trim()
+            : 'fcm_${title.hashCode}_${body.hashCode}_${DateTime.now().millisecondsSinceEpoch ~/ 60000}');
+
+    return ParsedPushPayload(
+      id: msgId,
+      alertId: alertIdRaw.isNotEmpty ? alertIdRaw : null,
+      title: title,
+      body: body,
+      symbol: symbol,
+      stockName: stockName.isNotEmpty ? stockName : symbol,
+      changePercent: changePercent,
+      isGain: changePercent >= 0,
+      displayTimeoutSeconds:
+          timeoutRaw != null && timeoutRaw > 0 ? timeoutRaw : null,
+    );
+  }
+
+  static int _notificationIdFor(ParsedPushPayload parsed) {
+    final alertId = parsed.alertId;
+    if (alertId != null && alertId.isNotEmpty) {
+      return alertId.hashCode;
+    }
+    return parsed.id.hashCode;
+  }
+
+  static Future<void> handleBackgroundRemoteMessage(
+    RemoteMessage message,
+  ) async {
+    final parsed = parseRemoteMessage(message);
+
+    if (parsed.alertId != null && parsed.alertId!.isNotEmpty) {
+      await PriceAlertsService.instance.markTriggeredFromRemote(parsed.alertId!);
+    }
+
+    if (parsed.title.isNotEmpty || parsed.body.isNotEmpty) {
+      await NotificationsScreen.appendIncomingNotification(
+        AppNotificationItem(
+          id: parsed.id,
+          symbol: parsed.symbol,
+          stockName: parsed.stockName,
+          title: parsed.title.isNotEmpty ? parsed.title : 'تنبيه جديد',
+          subtitle: parsed.body,
+          changePercent: parsed.changePercent,
+          isGain: parsed.isGain,
+          timestamp: DateTime.now(),
+          isRead: false,
+        ),
+      );
+    }
+
+    if (shouldShowBackgroundLocalNotification(
+      hasNotificationBlock: message.notification != null,
+      title: parsed.title,
+      body: parsed.body,
+    )) {
+      await instance.showLocalAlert(
+        title: parsed.title,
+        body: parsed.body,
+        id: _notificationIdFor(parsed),
+        timeoutAfterMs: parsed.displayTimeoutSeconds != null
+            ? parsed.displayTimeoutSeconds! * 1000
+            : null,
+        payload: parsed.symbol,
+      );
+    }
   }
 
   Future<void> initialize() {
@@ -61,6 +203,7 @@ class PushNotificationService {
       }
 
       await _initializeLocalNotifications();
+      await _bindListeners();
 
       final permission = await _messaging.requestPermission(
         alert: true,
@@ -86,10 +229,10 @@ class PushNotificationService {
         sound: true,
       );
 
-      await _waitForApnsTokenIfNeeded();
+      await _waitForApnsTokenIfNeeded(maxAttempts: 4);
+      await _subscribeToDefaultTopics();
       _cachedToken ??= await _fetchTokenWithTimeout();
       _printToken();
-      await _bindListeners();
       _initialized = true;
     } finally {
       if (_initialized) {
@@ -100,13 +243,58 @@ class PushNotificationService {
     }
   }
 
+  Future<void> syncDefaultTopicsIfNeeded({bool force = false}) async {
+    if (kIsWeb || (_topicsSubscribed && !force)) return;
+    await _subscribeToDefaultTopics(force: force);
+  }
+
+  Future<void> _subscribeToDefaultTopics({bool force = false}) async {
+    if (kIsWeb || (_topicsSubscribed && !force)) return;
+    if (defaultTargetPlatform != TargetPlatform.android &&
+        defaultTargetPlatform != TargetPlatform.iOS) {
+      return;
+    }
+
+    const base = AppManagerConfig.appSlug;
+    final topics = <String>[
+      'app_${base}_all',
+      if (defaultTargetPlatform == TargetPlatform.android) 'app_${base}_android',
+      if (defaultTargetPlatform == TargetPlatform.iOS) 'app_${base}_ios',
+    ];
+
+    var allSucceeded = true;
+    for (final topic in topics) {
+      try {
+        await _messaging
+            .subscribeToTopic(topic)
+            .timeout(const Duration(seconds: 5));
+        if (kDebugMode) {
+          debugPrint('FCM subscribed to topic: $topic');
+        }
+      } catch (e) {
+        allSucceeded = false;
+        if (kDebugMode) {
+          debugPrint('FCM topic subscription failed ($topic): $e');
+        }
+      }
+    }
+    _topicsSubscribed = allSucceeded;
+  }
+
   Future<String?> getToken() async {
+    if (kIsWeb) return null;
     if (!_initialized) {
       await initialize();
     }
 
-    _cachedToken ??= await _fetchTokenWithTimeout();
-    _printToken();
+    if (_cachedToken == null || _cachedToken!.trim().isEmpty) {
+      await _waitForApnsTokenIfNeeded(maxAttempts: 4);
+      _cachedToken = await _fetchTokenWithTimeout();
+      if (_cachedToken != null && !_topicsSubscribed) {
+        unawaited(_subscribeToDefaultTopics());
+      }
+      _printToken();
+    }
     return _cachedToken;
   }
 
@@ -148,6 +336,7 @@ class PushNotificationService {
                 AndroidFlutterLocalNotificationsPlugin>();
         final granted = await androidPlugin?.requestNotificationsPermission();
         if (granted != null && granted) {
+          await syncDefaultTopicsIfNeeded(force: true);
           return true;
         }
       }
@@ -157,8 +346,13 @@ class PushNotificationService {
         badge: true,
         sound: true,
       );
-      final fcmGranted = permission.authorizationStatus == AuthorizationStatus.authorized ||
-          permission.authorizationStatus == AuthorizationStatus.provisional;
+      final fcmGranted =
+          permission.authorizationStatus == AuthorizationStatus.authorized ||
+              permission.authorizationStatus == AuthorizationStatus.provisional;
+
+      if (fcmGranted) {
+        await syncDefaultTopicsIfNeeded(force: true);
+      }
 
       if (fcmGranted && defaultTargetPlatform == TargetPlatform.android) {
         return await areNotificationsEnabled();
@@ -181,7 +375,14 @@ class PushNotificationService {
       ),
     );
 
-    await _localNotifications.initialize(settings);
+    await _localNotifications.initialize(
+      settings,
+      onDidReceiveNotificationResponse: (details) {
+        _openedController.add(<String, dynamic>{
+          if (details.payload != null) 'payload': details.payload,
+        });
+      },
+    );
 
     final androidPlugin =
         _localNotifications.resolvePlatformSpecificImplementation<
@@ -203,10 +404,10 @@ class PushNotificationService {
     await androidPlugin?.requestNotificationsPermission();
   }
 
-  Future<void> _waitForApnsTokenIfNeeded() async {
+  Future<void> _waitForApnsTokenIfNeeded({int maxAttempts = 6}) async {
     if (defaultTargetPlatform != TargetPlatform.iOS) return;
 
-    for (var attempt = 0; attempt < 12; attempt++) {
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
       final apnsToken = await _messaging.getAPNSToken();
       if (apnsToken != null && apnsToken.isNotEmpty) {
         if (kDebugMode) {
@@ -225,63 +426,99 @@ class PushNotificationService {
 
     FirebaseMessaging.onMessage.listen(_showForegroundNotification);
 
-    FirebaseMessaging.onMessageOpenedApp.listen((message) {
-      if (kDebugMode) {
-        debugPrint(
-          'FCM onMessageOpenedApp id=${message.messageId ?? "-"} data=${message.data}',
-        );
-      }
+    FirebaseMessaging.onMessageOpenedApp.listen((message) async {
+      await _recordOpenedMessage(message);
     });
 
     final initialMessage = await _messaging.getInitialMessage().timeout(
           const Duration(seconds: 3),
           onTimeout: () => null,
         );
-    if (initialMessage != null && kDebugMode) {
-      debugPrint(
-        'FCM initialMessage id=${initialMessage.messageId ?? "-"} data=${initialMessage.data}',
-      );
+    if (initialMessage != null) {
+      await _recordOpenedMessage(initialMessage);
     }
   }
 
-  Future<String?> _fetchTokenWithTimeout() {
-    return _messaging.getToken().timeout(
-          const Duration(seconds: 4),
-          onTimeout: () => null,
-        );
+  Future<void> _recordOpenedMessage(RemoteMessage message) async {
+    if (kDebugMode) {
+      debugPrint(
+        'FCM opened id=${message.messageId ?? "-"} data=${message.data}',
+      );
+    }
+    final parsed = parseRemoteMessage(message);
+    if (parsed.alertId != null && parsed.alertId!.isNotEmpty) {
+      await PriceAlertsService.instance.markTriggeredFromRemote(parsed.alertId!);
+    }
+    if (parsed.title.isNotEmpty || parsed.body.isNotEmpty) {
+      await NotificationsScreen.appendIncomingNotification(
+        AppNotificationItem(
+          id: parsed.id,
+          symbol: parsed.symbol,
+          stockName: parsed.stockName,
+          title: parsed.title.isNotEmpty ? parsed.title : 'تنبيه جديد',
+          subtitle: parsed.body,
+          changePercent: parsed.changePercent,
+          isGain: parsed.isGain,
+          timestamp: DateTime.now(),
+          isRead: false,
+        ),
+      );
+    }
+    _openedController.add(message.data);
+  }
+
+  Future<String?> _fetchTokenWithTimeout() async {
+    try {
+      final token = await _messaging.getToken().timeout(
+            const Duration(seconds: 6),
+            onTimeout: () => null,
+          );
+      return (token != null && token.trim().isNotEmpty) ? token.trim() : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> _showForegroundNotification(RemoteMessage message) async {
-    if (!_localNotificationsReady ||
-        defaultTargetPlatform != TargetPlatform.android) {
-      return;
+    final parsed = parseRemoteMessage(message);
+    if (parsed.alertId != null && parsed.alertId!.isNotEmpty) {
+      await PriceAlertsService.instance.markTriggeredFromRemote(parsed.alertId!);
+    }
+    if (parsed.title.isEmpty && parsed.body.isEmpty) return;
+
+    await NotificationsScreen.appendIncomingNotification(
+      AppNotificationItem(
+        id: parsed.id,
+        symbol: parsed.symbol,
+        stockName: parsed.stockName,
+        title: parsed.title.isNotEmpty ? parsed.title : 'تنبيه جديد',
+        subtitle: parsed.body,
+        changePercent: parsed.changePercent,
+        isGain: parsed.isGain,
+        timestamp: DateTime.now(),
+        isRead: false,
+      ),
+    );
+
+    if (!_localNotificationsReady) {
+      await _initializeLocalNotifications();
     }
 
-    final title = (message.notification?.title ?? message.data['title'] ?? '')
-        .toString()
-        .trim();
-    final body = (message.notification?.body ?? message.data['body'] ?? '')
-        .toString()
-        .trim();
+    // On iOS, notification-block pushes are already presented by APNs options;
+    // display locally when data-only or on Android.
+    final shouldShowOnPlatform =
+        defaultTargetPlatform == TargetPlatform.android ||
+            message.notification == null;
+    if (!shouldShowOnPlatform) return;
 
-    if (title.isEmpty && body.isEmpty) return;
-
-    await _localNotifications.show(
-      message.messageId?.hashCode ??
-          DateTime.now().millisecondsSinceEpoch ~/ 1000,
-      title,
-      body,
-      NotificationDetails(
-        android: AndroidNotificationDetails(
-          _defaultAndroidChannel.id,
-          _defaultAndroidChannel.name,
-          channelDescription: _defaultAndroidChannel.description,
-          importance: Importance.max,
-          priority: Priority.high,
-          icon: '@mipmap/ic_launcher',
-          playSound: true,
-        ),
-      ),
+    await showLocalAlert(
+      title: parsed.title,
+      body: parsed.body,
+      id: _notificationIdFor(parsed),
+      timeoutAfterMs: parsed.displayTimeoutSeconds != null
+          ? parsed.displayTimeoutSeconds! * 1000
+          : null,
+      payload: parsed.symbol,
     );
   }
 
@@ -289,9 +526,16 @@ class PushNotificationService {
     required String title,
     required String body,
     int? id,
+    int? timeoutAfterMs,
+    String? payload,
   }) async {
-    if (!_localNotificationsReady) return;
+    if (kIsWeb) return;
     try {
+      if (!_localNotificationsReady) {
+        await _initializeLocalNotifications();
+      }
+      if (!_localNotificationsReady) return;
+
       final notificationId = id ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000);
       await _localNotifications.show(
         notificationId,
@@ -306,6 +550,9 @@ class PushNotificationService {
             priority: Priority.high,
             icon: '@mipmap/ic_launcher',
             playSound: true,
+            enableVibration: true,
+            enableLights: true,
+            timeoutAfter: timeoutAfterMs,
           ),
           iOS: const DarwinNotificationDetails(
             presentAlert: true,
@@ -313,6 +560,7 @@ class PushNotificationService {
             presentSound: true,
           ),
         ),
+        payload: payload,
       );
     } catch (e) {
       if (kDebugMode) {

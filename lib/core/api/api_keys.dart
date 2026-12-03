@@ -1,4 +1,11 @@
-﻿class ApiKeys {
+﻿import 'dart:async';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
+class ApiKeys {
+  static const String _prefBaseUrlKey = 'runtime_almurakib_base_url_v1';
+  static const String _prefTokenKey = 'runtime_almurakib_token_v1';
+
   // ====== AlMurakib Smart API Gateway (data.almurakib.com) ======
   static const String defaultAlmurakibBaseUrl =
       'https://data.almurakib.com/api/v1/smart/stock';
@@ -9,6 +16,7 @@
   static void setAlmurakibBaseUrl(String? url) {
     if (url != null && url.trim().isNotEmpty) {
       _almurakibBaseUrl = normalizeBaseUrl(url);
+      unawaited(_persistOverride(_prefBaseUrlKey, _almurakibBaseUrl));
     }
   }
 
@@ -43,7 +51,29 @@
   static void setAlmurakibToken(String? token) {
     if (token != null && token.trim().isNotEmpty) {
       _almurakibToken = token.trim();
+      unawaited(_persistOverride(_prefTokenKey, _almurakibToken));
     }
+  }
+
+  static Future<void> _persistOverride(String key, String value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(key, value);
+    } catch (_) {}
+  }
+
+  static Future<void> restorePersistedOverrides() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedBase = prefs.getString(_prefBaseUrlKey);
+      if (savedBase != null && savedBase.trim().isNotEmpty) {
+        _almurakibBaseUrl = normalizeBaseUrl(savedBase);
+      }
+      final savedToken = prefs.getString(_prefTokenKey);
+      if (savedToken != null && savedToken.trim().isNotEmpty) {
+        _almurakibToken = savedToken.trim();
+      }
+    } catch (_) {}
   }
 
   // ====== Dynamic Endpoints Map (Customizable from Manager) ======
