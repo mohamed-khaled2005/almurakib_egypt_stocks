@@ -28,6 +28,7 @@ import 'package:egyptian_stock_monitor/screens/market_today_screen.dart';
 import 'package:egyptian_stock_monitor/screens/stock_comparison_screen.dart';
 import 'package:egyptian_stock_monitor/screens/stock_pivot_points_screen.dart';
 import 'package:egyptian_stock_monitor/services/push_notification_service.dart';
+import 'package:egyptian_stock_monitor/widgets/ad_banner_card.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
 class _FakeAuthManager extends AppManagerProvider {
@@ -390,6 +391,108 @@ void main() {
       PriceAlertsService.instance.resetForTest();
       ApiKeys.setAlmurakibToken(ApiKeys.defaultAlmurakibToken);
       ApiKeys.setAlmurakibBaseUrl(ApiKeys.defaultAlmurakibBaseUrl);
+    });
+
+    test('PriceAlertsService restores server alerts after local wipe and tracks deletes', () async {
+      PriceAlertsService.instance.resetForTest();
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+
+      final syncedDeletedBatches = <List<String>>[];
+      final serverStore = <Map<String, dynamic>>[
+        <String, dynamic>{
+          'client_alert_id': 'alt_srv_99',
+          'symbol': 'EGX:COMI',
+          'stock_name': 'التجاري الدولي',
+          'target_price': 140.0,
+          'direction': 'above',
+          'is_active': true,
+          'is_triggered': false,
+        },
+      ];
+
+      PriceAlertsService.bindRemotePullHandler(() async => serverStore);
+      PriceAlertsService.bindRemoteSyncWithDeletesHandler((payload, deletedIds) async {
+        syncedDeletedBatches.add(deletedIds);
+        serverStore.removeWhere((row) => deletedIds.contains(row['client_alert_id']));
+        return serverStore;
+      });
+
+      await PriceAlertsService.instance.init();
+
+      expect(PriceAlertsService.instance.alerts.length, 1);
+      expect(PriceAlertsService.instance.alerts.single.id, 'alt_srv_99');
+      expect(PriceAlertsService.instance.alerts.single.targetPrice, 140.0);
+
+      await PriceAlertsService.instance.removeAlert('alt_srv_99');
+      expect(syncedDeletedBatches.last, contains('alt_srv_99'));
+      expect(PriceAlertsService.instance.alerts, isEmpty);
+
+      PriceAlertsService.instance.resetForTest();
+    });
+
+    test('StockService.getBySymbols resolves directly from LiveSocket with 0 REST calls on cold cache', () async {
+      // Clear pre-seeded stocks cache cleanly
+      StockService.resetAllCachesForTest();
+      LiveSocketService.instance.setAuthenticatedForTest(true);
+      LiveSocketService.instance.emitUpdateForTest(
+        LivePriceUpdate(
+          symbol: 'EGX:COMI',
+          price: 135.75,
+          change: 3.25,
+          changePercent: 2.45,
+          receivedAt: DateTime.now(),
+        ),
+      );
+
+      final result = await StockService.getBySymbols(<String>['EGX:COMI']);
+      expect(result.length, 1);
+      expect(result.single.price, 135.75);
+      expect(result.single.displayName, 'التجاري الدولي');
+      expect(recordedRequests, isEmpty);
+    });
+
+    test('TranslationService deduplicates duplicate Manager index entries keeping Arabic name', () async {
+      await TranslationService.applyManagerTranslations(
+        <String, dynamic>{},
+        managedIndices: <Map<String, dynamic>>[
+          <String, dynamic>{
+            'symbol': 'EGX30',
+            'name_en': 'EGX 30 Index',
+            'name_ar': 'مؤشر البورصة المصرية الرئيسي EGX30',
+          },
+          <String, dynamic>{
+            'symbol': 'EGX:EGX30',
+            'name_en': 'EGX:EGX30',
+            'name_ar': null,
+          },
+        ],
+      );
+
+      expect(TranslationService.managedIndices.length, 1);
+      expect(
+        TranslationService.managedIndices.single.preferredName,
+        'مؤشر البورصة المصرية الرئيسي EGX30',
+      );
+    });
+
+    testWidgets('AdBannerCard hides completely with zero dummy fallback ad when activeAd is null', (tester) async {
+      await tester.pumpWidget(
+        ChangeNotifierProvider<AppManagerProvider>.value(
+          value: _FakeAuthManager(),
+          child: const MaterialApp(
+            home: Scaffold(
+              body: AdBannerCard(
+                padding: EdgeInsets.all(16),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.textContaining('الأمل'), findsNothing);
+      expect(find.textContaining('ابدأ التداول'), findsNothing);
+      expect(find.textContaining('افتح حساب'), findsNothing);
+      expect(tester.getSize(find.byType(AdBannerCard)), Size.zero);
     });
   });
 

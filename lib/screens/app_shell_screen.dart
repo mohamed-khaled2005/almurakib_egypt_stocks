@@ -86,7 +86,12 @@ class _AppShellScreenState extends State<AppShellScreen> {
     _hideOurAppsTab = false;
     _pageCache = List<Widget?>.filled(_pageCount, null, growable: false);
 
-    FavoritesService.init();
+    FavoritesService.init().then((_) {
+      final favs = FavoritesService.favoritesNotifier.value;
+      if (favs.isNotEmpty) {
+        LiveSocketService.instance.subscribeBatch(favs.toList());
+      }
+    });
     NotificationsScreen.syncUnreadCountFromStorage();
     TranslationService.getTranslations();
     LiveSocketService.instance.init();
@@ -1678,10 +1683,9 @@ class _AppShellScreenState extends State<AppShellScreen> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (_index != _moreTabIndex)
-                  Container(
-                    color: const Color(0xFFFEFEFE),
-                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
-                    child: const AdBannerCard(),
+                  const AdBannerCard(
+                    backgroundColor: Color(0xFFFEFEFE),
+                    padding: EdgeInsets.fromLTRB(16, 2, 16, 4),
                   ),
                 Container(
                   decoration: const BoxDecoration(

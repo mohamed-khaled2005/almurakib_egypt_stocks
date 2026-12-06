@@ -128,6 +128,7 @@ class LiveSocketService {
   int _reconnectAttempts = 0;
   bool _stopped = false;
   String? _activeAuthKey;
+  DateTime? _lastMessageAt;
 
   final Set<String> _subscribedSymbols = <String>{};
   final Map<String, LivePriceUpdate> _latestPrices = <String, LivePriceUpdate>{};
@@ -139,6 +140,19 @@ class LiveSocketService {
   bool get isConnected => _isConnected;
   bool get isAuthenticated => _isAuthenticated;
   Stream<LivePriceUpdate> get priceStream => _priceStreamController.stream;
+
+  /// Snapshot of all latest valid WebSocket quotes, keyed canonically (`EGX:SYM`).
+  List<LivePriceUpdate> get latestUpdatesSnapshot {
+    final byCanonical = <String, LivePriceUpdate>{};
+    for (final update in _latestPrices.values) {
+      if (update.price <= 0 || update.symbol.isEmpty) continue;
+      final canonical = EgxSymbol.qualify(update.symbol);
+      if (canonical.isNotEmpty && EgxSymbol.isEgx(canonical)) {
+        byCanonical[canonical] = update;
+      }
+    }
+    return byCanonical.values.toList();
+  }
 
   Stream<LivePriceUpdate> streamFor(String symbol) {
     return _priceStreamController.stream
@@ -173,7 +187,173 @@ class LiveSocketService {
     _subscribedSymbols.clear();
     _latestPrices.clear();
     _activeAuthKey = null;
+    _lastMessageAt = null;
     _reconnectAttempts = 0;
+  }
+
+  /// Ensures the WebSocket connection is active (useful after resuming from
+  /// background when Android/iOS may have suspended the underlying TCP socket).
+  void ensureConnected() {
+    if (_stopped) return;
+    if (!_isConnected || !_isAuthenticated) {
+      _reconnectAttempts = 0;
+      connect();
+      return;
+    }
+
+    final lastMsg = _lastMessageAt;
+    if (lastMsg != null &&
+        DateTime.now().difference(lastMsg) > const Duration(seconds: 35)) {
+      _handleDisconnect();
+      return;
+    }
+
+    try {
+      _channel?.sink.add(jsonEncode({'type': 'ping'}));
+    } catch (_) {
+      _handleDisconnect();
+    }
+  }
+
+  /// Subscribes to [symbols] and briefly waits for initial socket snapshots
+  /// when the WebSocket is actively connected. Returns immediately (0ms) when
+  /// offline/stopped so callers fall back to REST without delay.
+  Future<void> subscribeAndAwaitQuotes(
+    List<String> symbols, {
+    Duration timeout = const Duration(milliseconds: 900),
+  }) async {
+    final targets = symbols
+        .map(EgxSymbol.qualify)
+        .where((s) => s.isNotEmpty && EgxSymbol.isEgx(s))
+        .toSet()
+        .toList();
+    if (targets.isEmpty) return;
+
+    subscribeBatch(targets);
+
+    final missing = targets.where((s) => getLatestPrice(s) == null).toSet();
+    if (missing.isEmpty) return;
+
+    if (_stopped || !_isConnected) return;
+
+    final completer = Completer<void>();
+    Timer? timer;
+    StreamSubscription<LivePriceUpdate>? sub;
+
+    void finish() {
+      timer?.cancel();
+      sub?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+
+    timer = Timer(timeout, finish);
+    sub = _priceStreamController.stream.listen((update) {
+      if (update.price <= 0) return;
+      final q = EgxSymbol.qualify(update.symbol);
+      missing.remove(q);
+      if (missing.isEmpty) {
+        finish();
+      }
+    });
+
+    await completer.future;
+  }
+
+  /// Fetches fresh snapshots for a batch of EGX symbols using a short-lived
+  /// isolated WebSocket connection (safe in WorkManager/headless isolates).
+  static Future<Map<String, LivePriceUpdate>> fetchSnapshotBatch(
+    List<String> symbols, {
+    Duration timeout = const Duration(seconds: 4),
+    String? overrideUrl,
+    String? overrideKey,
+  }) async {
+    final normalized = <String>{};
+    for (final raw in symbols) {
+      final norm = EgxSymbol.qualify(raw);
+      if (norm.isNotEmpty && EgxSymbol.isEgx(norm)) {
+        normalized.add(norm);
+      }
+    }
+    if (normalized.isEmpty) return <String, LivePriceUpdate>{};
+
+    final url = (overrideUrl ?? ApiKeys.liveSocketUrl).trim();
+    final key = (overrideKey ?? ApiKeys.liveSocketKey).trim();
+    if (url.isEmpty || key.isEmpty) return <String, LivePriceUpdate>{};
+
+    final expectedShort = normalized.map(EgxSymbol.stripExchange).toSet();
+    final results = <String, LivePriceUpdate>{};
+    final completer = Completer<Map<String, LivePriceUpdate>>();
+
+    WebSocketChannel? channel;
+    StreamSubscription? sub;
+    Timer? timer;
+
+    Future<void> finish() async {
+      timer?.cancel();
+      try {
+        await sub?.cancel();
+      } catch (_) {}
+      try {
+        await channel?.sink.close();
+      } catch (_) {}
+      if (!completer.isCompleted) {
+        completer.complete(results);
+      }
+    }
+
+    timer = Timer(timeout, () {
+      unawaited(finish());
+    });
+
+    try {
+      channel = IOWebSocketChannel.connect(Uri.parse(url));
+      var subscribed = false;
+
+      sub = channel.stream.listen(
+        (raw) {
+          try {
+            final decoded = jsonDecode(raw.toString());
+            if (decoded is! Map<String, dynamic>) return;
+            final type = decoded['type']?.toString();
+            if (type == 'authenticated' && !subscribed) {
+              subscribed = true;
+              final items = normalized
+                  .map((sym) => {'symbol': sym, 'timeframe': '60'})
+                  .toList();
+              channel?.sink.add(jsonEncode({
+                'type': 'subscribe_batch',
+                'items': items,
+              }));
+            } else if (type == 'price') {
+              final update = LivePriceUpdate.fromJson(decoded);
+              if (update.symbol.isEmpty || update.price <= 0) return;
+              final exch = EgxSymbol.exchangeOf(update.symbol);
+              if (exch.isNotEmpty && exch != EgxSymbol.exchange) return;
+              final canonical = EgxSymbol.qualify(update.symbol);
+              results[canonical] = update;
+              if (expectedShort
+                  .every((short) => results.containsKey('EGX:$short'))) {
+                unawaited(finish());
+              }
+            }
+          } catch (_) {}
+        },
+        onError: (_) => unawaited(finish()),
+        onDone: () => unawaited(finish()),
+        cancelOnError: true,
+      );
+
+      channel.sink.add(jsonEncode({
+        'type': 'auth',
+        'key': key,
+      }));
+    } catch (_) {
+      await finish();
+    }
+
+    return completer.future;
   }
 
   void reconnectWithUpdatedKey(String? nextKey) {
@@ -267,6 +447,7 @@ class LiveSocketService {
 
   void _onMessageReceived(dynamic rawMessage) {
     try {
+      _lastMessageAt = DateTime.now();
       final decoded = jsonDecode(rawMessage.toString());
       if (decoded is! Map<String, dynamic>) return;
 

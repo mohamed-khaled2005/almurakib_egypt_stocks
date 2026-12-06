@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 class ApiKeys {
   static const String _prefBaseUrlKey = 'runtime_almurakib_base_url_v1';
   static const String _prefTokenKey = 'runtime_almurakib_token_v1';
+  static const String _prefLiveSocketKeyKey = 'runtime_live_socket_key_v1';
 
   // ====== AlMurakib Smart API Gateway (data.almurakib.com) ======
   static const String defaultAlmurakibBaseUrl =
@@ -73,6 +74,10 @@ class ApiKeys {
       if (savedToken != null && savedToken.trim().isNotEmpty) {
         _almurakibToken = savedToken.trim();
       }
+      final savedSocketKey = prefs.getString(_prefLiveSocketKeyKey);
+      if (savedSocketKey != null && savedSocketKey.trim().isNotEmpty) {
+        _liveSocketKey = savedSocketKey.trim();
+      }
     } catch (_) {}
   }
 
@@ -110,6 +115,7 @@ class ApiKeys {
   static void setLiveSocketKey(String? key) {
     if (key != null && key.trim().isNotEmpty) {
       _liveSocketKey = key.trim();
+      unawaited(_persistOverride(_prefLiveSocketKeyKey, _liveSocketKey));
     }
   }
 

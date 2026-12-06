@@ -8,8 +8,18 @@ import '../providers/app_manager_provider.dart';
 class AdBannerCard extends StatefulWidget {
   final VoidCallback? onClose;
   final ManualAdModel? ad;
+  final EdgeInsetsGeometry? padding;
+  final Color? backgroundColor;
+  final bool safeAreaBottom;
 
-  const AdBannerCard({super.key, this.onClose, this.ad});
+  const AdBannerCard({
+    super.key,
+    this.onClose,
+    this.ad,
+    this.padding,
+    this.backgroundColor,
+    this.safeAreaBottom = false,
+  });
 
   @override
   State<AdBannerCard> createState() => _AdBannerCardState();
@@ -47,23 +57,46 @@ class _AdBannerCardState extends State<AdBannerCard> {
     }
   }
 
+  Widget _wrapOuter(Widget child) {
+    Widget result = child;
+    if (widget.padding != null) {
+      result = Padding(padding: widget.padding!, child: result);
+    }
+    if (widget.backgroundColor != null) {
+      result = Container(color: widget.backgroundColor, child: result);
+    }
+    if (widget.safeAreaBottom) {
+      result = SafeArea(top: false, child: result);
+    }
+    return result;
+  }
+
+  bool _hasRenderableTextAd(ManualAdModel ad) {
+    final hasText = ad.title.trim().isNotEmpty ||
+        (ad.subtitle != null && ad.subtitle!.trim().isNotEmpty);
+    return hasText && ad.targetUrl.trim().isNotEmpty;
+  }
+
   @override
   Widget build(BuildContext context) {
     final manager = context.watch<AppManagerProvider>();
     final activeAd = widget.ad ?? manager.activeAd;
 
-    // Track impression if active ad is present
-    if (activeAd != null) {
+    if (activeAd == null) {
+      return const SizedBox.shrink();
+    }
+
+    if (activeAd.isImageAd && activeAd.imageUrl.isNotEmpty) {
       _trackImpression(activeAd, manager);
+      return _wrapOuter(_buildImageAd(context, activeAd, manager));
     }
 
-    // If it's an image ad and has a valid image URL
-    if (activeAd != null && activeAd.isImageAd && activeAd.imageUrl.isNotEmpty) {
-      return _buildImageAd(context, activeAd, manager);
+    if (_hasRenderableTextAd(activeAd)) {
+      _trackImpression(activeAd, manager);
+      return _wrapOuter(_buildTextAd(context, activeAd, manager));
     }
 
-    // Default or configured Text Ad
-    return _buildTextAd(context, activeAd, manager);
+    return const SizedBox.shrink();
   }
 
   Widget _buildImageAd(
@@ -79,7 +112,7 @@ class _AdBannerCardState extends State<AdBannerCard> {
         border: Border.all(color: const Color(0xFFE5E7EB)),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.04),
+            color: Colors.black.withValues(alpha: 0.04),
             blurRadius: 8,
             offset: const Offset(0, 3),
           ),
@@ -96,7 +129,9 @@ class _AdBannerCardState extends State<AdBannerCard> {
                 height: 80,
                 width: double.infinity,
                 fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => _buildTextAd(context, ad, manager),
+                errorBuilder: (_, __, ___) => _hasRenderableTextAd(ad)
+                    ? _buildTextAd(context, ad, manager)
+                    : const SizedBox.shrink(),
               ),
             ),
           ],
@@ -107,21 +142,18 @@ class _AdBannerCardState extends State<AdBannerCard> {
 
   Widget _buildTextAd(
     BuildContext context,
-    ManualAdModel? ad,
+    ManualAdModel ad,
     AppManagerProvider manager,
   ) {
-    final String title = (ad != null && ad.title.trim().isNotEmpty)
-        ? ad.title.trim()
-        : 'شركة الأمل للوساطة';
-    final String subtitle = (ad != null && ad.subtitle != null && ad.subtitle!.trim().isNotEmpty)
-        ? ad.subtitle!.trim()
-        : 'ابدأ التداول في البورصة المصرية';
-    final String targetUrl = (ad != null && ad.targetUrl.trim().isNotEmpty)
-        ? ad.targetUrl.trim()
-        : 'https://almurakib.com';
-    final String actionText = (ad != null && ad.buttonText.trim().isNotEmpty)
-        ? ad.buttonText.trim()
-        : 'افتح حساب';
+    final String title = ad.title.trim();
+    final String subtitle = ad.subtitle?.trim() ?? '';
+    final String targetUrl = ad.targetUrl.trim();
+    final String actionText =
+        ad.buttonText.trim().isNotEmpty ? ad.buttonText.trim() : 'عرض التفاصيل';
+
+    if ((title.isEmpty && subtitle.isEmpty) || targetUrl.isEmpty) {
+      return const SizedBox.shrink();
+    }
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 2),
@@ -132,7 +164,7 @@ class _AdBannerCardState extends State<AdBannerCard> {
         border: Border.all(color: const Color(0xFFE5E7EB)),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.02),
+            color: Colors.black.withValues(alpha: 0.02),
             blurRadius: 8,
             offset: const Offset(0, 3),
           ),

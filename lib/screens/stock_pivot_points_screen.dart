@@ -49,6 +49,9 @@ class _StockPivotPointsScreenState extends State<StockPivotPointsScreen> {
     _selectedStock = widget.initialStock != null
         ? StockService.mergeLatestSocketQuote(widget.initialStock!)
         : null;
+    if (_selectedStock != null && _selectedStock!.canUseWebSocket) {
+      LiveSocketService.instance.subscribe(_selectedStock!.symbol);
+    }
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _initData();
   }
@@ -453,10 +456,7 @@ class _StockPivotPointsScreenState extends State<StockPivotPointsScreen> {
           ),
 
           // Fixed Ad Banner at bottom
-          const SafeArea(
-            top: false,
-            child: AdBannerCard(),
-          ),
+          const AdBannerCard(safeAreaBottom: true),
         ],
       ),
     );

@@ -1,10 +1,14 @@
 ﻿import 'dart:async';
+import 'package:app_settings/app_settings.dart';
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 
 import '../core/models/stock_model.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
 import '../core/services/stock_service.dart';
+import '../providers/app_manager_provider.dart';
+import '../services/background_price_alerts_worker.dart';
 import '../services/push_notification_service.dart';
 import '../widgets/chevron_right_icon.dart';
 import '../widgets/stock_logo_widget.dart';
@@ -18,16 +22,21 @@ class PriceAlertsScreen extends StatefulWidget {
   State<PriceAlertsScreen> createState() => _PriceAlertsScreenState();
 }
 
-class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
+class _PriceAlertsScreenState extends State<PriceAlertsScreen>
+    with WidgetsBindingObserver {
   List<StockModel> _allStocks = [];
   bool _loadingStocks = false;
+  bool _notificationsEnabled = true;
   StreamSubscription<LivePriceUpdate>? _socketSub;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadStocks();
+    _checkNotificationPermission();
+    unawaited(PriceAlertsService.instance.pullAndSyncWithRemote());
     if (widget.preselectedStock != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _openCreateAlert(preselected: widget.preselectedStock);
@@ -36,7 +45,105 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkNotificationPermission();
+    }
+  }
+
+  Future<void> _checkNotificationPermission() async {
+    final enabled = await PushNotificationService.instance.areNotificationsEnabled();
+    if (mounted && enabled != _notificationsEnabled) {
+      setState(() => _notificationsEnabled = enabled);
+    }
+  }
+
+  Future<void> _enableNotifications() async {
+    final granted =
+        await PushNotificationService.instance.requestNotificationPermission();
+    if (!granted) {
+      await AppSettings.openAppSettings(type: AppSettingsType.notification);
+    }
+    await _checkNotificationPermission();
+    if (mounted) {
+      try {
+        await context.read<AppManagerProvider>().syncPushToken(force: true);
+      } catch (_) {}
+    }
+  }
+
+  Widget _buildPermissionBanner() {
+    if (_notificationsEnabled) return const SizedBox.shrink();
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFFCA5A5)),
+      ),
+      child: Row(
+        textDirection: TextDirection.rtl,
+        children: [
+          const Icon(
+            Icons.notifications_off_rounded,
+            color: Color(0xFFC1121F),
+            size: 24,
+          ),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'الإشعارات غير مفعّلة على هذا الجهاز',
+                  style: TextStyle(
+                    fontFamily: 'Tajawal',
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF991B1B),
+                  ),
+                ),
+                SizedBox(height: 2),
+                Text(
+                  'فعّل صلاحية الإشعارات لتصلك تنبيهات الأسعار عند إغلاق التطبيق.',
+                  style: TextStyle(
+                    fontFamily: 'Tajawal',
+                    fontSize: 11.5,
+                    color: Color(0xFF7F1D1D),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: _enableNotifications,
+            style: TextButton.styleFrom(
+              backgroundColor: const Color(0xFFC1121F),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+            child: const Text(
+              'تفعيل',
+              style: TextStyle(
+                fontFamily: 'Tajawal',
+                fontWeight: FontWeight.w800,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _socketSub?.cancel();
     super.dispose();
   }
@@ -296,6 +403,7 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
                   return ListView(
                     padding: const EdgeInsets.all(16),
                     children: [
+                      _buildPermissionBanner(),
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 24,
@@ -399,6 +507,7 @@ class _PriceAlertsScreenState extends State<PriceAlertsScreen> {
                     vertical: 12,
                   ),
                   children: [
+                    _buildPermissionBanner(),
                     ...alerts.map((alert) {
                       final stock = _findStock(alert.symbol);
                       final dirText = alert.direction == AlertDirection.above
@@ -646,6 +755,9 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
           _findStockInList(alert.symbol, widget.allStocks);
       if (_selectedStock != null) {
         _selectedStock = StockService.mergeLatestSocketQuote(_selectedStock!);
+        if (_selectedStock!.canUseWebSocket) {
+          LiveSocketService.instance.subscribe(_selectedStock!.symbol);
+        }
       }
       _direction = alert.direction;
       _priceController = TextEditingController(
@@ -656,6 +768,9 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
           (widget.allStocks.isNotEmpty ? widget.allStocks.first : null);
       if (_selectedStock != null) {
         _selectedStock = StockService.mergeLatestSocketQuote(_selectedStock!);
+        if (_selectedStock!.canUseWebSocket) {
+          LiveSocketService.instance.subscribe(_selectedStock!.symbol);
+        }
       }
       _direction = AlertDirection.below;
       _priceController = TextEditingController(
@@ -1040,9 +1155,14 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
 
     setState(() => _isSaving = true);
 
+    bool permissionGranted = true;
     try {
-      await PushNotificationService.instance.requestNotificationPermission();
+      permissionGranted = await PushNotificationService.instance
+          .requestNotificationPermission();
       await PushNotificationService.instance.initialize();
+      if (mounted) {
+        await context.read<AppManagerProvider>().syncPushToken(force: true);
+      }
     } catch (_) {}
 
     if (widget.alert != null) {
@@ -1060,8 +1180,20 @@ class _EditOrAddAlertScreenState extends State<EditOrAddAlertScreen> {
       );
     }
 
+    unawaited(BackgroundPriceAlertsWorker.scheduleOneOffCheck());
+
     if (!mounted) return;
     setState(() => _isSaving = false);
+    if (!permissionGranted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'تم حفظ التنبيه. يُرجى تفعيل الإشعارات من إعدادات الجهاز لضمان وصوله عند إغلاق التطبيق.',
+            style: TextStyle(fontFamily: 'Tajawal'),
+          ),
+        ),
+      );
+    }
     Navigator.pop(context);
   }
 

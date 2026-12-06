@@ -7,11 +7,14 @@ import 'package:workmanager/workmanager.dart';
 import '../core/api/api_client.dart';
 import '../core/api/api_endpoints.dart';
 import '../core/api/api_keys.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
 import '../core/utils/egx_symbol.dart';
 
 const String kPriceAlertsBackgroundTaskId =
     'com.almurakib.egyptappstocks.priceAlertsCheck';
+const String kPriceAlertsBackgroundOneOffId =
+    'com.almurakib.egyptappstocks.priceAlertsImmediate';
 
 @pragma('vm:entry-point')
 void priceAlertsCallbackDispatcher() {
@@ -62,6 +65,9 @@ class BackgroundPriceAlertsWorker {
     try {
       if (!hasActiveAlerts) {
         await Workmanager().cancelByUniqueName(kPriceAlertsBackgroundTaskId);
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          await Workmanager().cancelByUniqueName(kPriceAlertsBackgroundOneOffId);
+        }
         return;
       }
 
@@ -69,12 +75,36 @@ class BackgroundPriceAlertsWorker {
         kPriceAlertsBackgroundTaskId,
         kPriceAlertsBackgroundTaskId,
         frequency: const Duration(minutes: 15),
-        existingWorkPolicy: ExistingPeriodicWorkPolicy.update,
+        existingWorkPolicy: ExistingPeriodicWorkPolicy.keep,
         constraints: Constraints(networkType: NetworkType.connected),
       );
     } catch (e) {
       if (kDebugMode) {
         debugPrint('Workmanager schedule sync failed: $e');
+      }
+    }
+  }
+
+  static Future<void> scheduleOneOffCheck({
+    Duration delay = const Duration(seconds: 30),
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    if (!_initialized) {
+      await ensureInitialized();
+    }
+    if (!_initialized) return;
+
+    try {
+      await Workmanager().registerOneOffTask(
+        kPriceAlertsBackgroundOneOffId,
+        kPriceAlertsBackgroundTaskId,
+        initialDelay: delay,
+        existingWorkPolicy: ExistingWorkPolicy.replace,
+        constraints: Constraints(networkType: NetworkType.connected),
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('Workmanager one-off schedule failed: $e');
       }
     }
   }
@@ -99,43 +129,68 @@ class BackgroundPriceAlertsWorker {
           .toList();
       if (symbols.isEmpty) return true;
 
-      // Single batched quote request covering all active alerted symbols
-      final data = await ApiClient.get(
-        ApiEndpoints.latest(
-          symbol: symbols.join(','),
-          getProfile: false,
-          type: 'stock',
-          subType: 'common',
-        ),
-        forceRefresh: true,
-        cacheTtl: Duration.zero,
-      );
-
-      final resp = data['response'];
-      if (resp is! List || resp.isEmpty) return true;
-
       final pricesBySymbol = <String, double>{};
-      for (final raw in resp.whereType<Map>()) {
-        final ticker =
-            (raw['ticker'] ?? raw['symbol'] ?? raw['s'] ?? '').toString().trim();
-        if (ticker.isEmpty) continue;
-        final exchange = (raw['exchange'] ?? '').toString();
-        if (exchange.isNotEmpty &&
-            !exchange.toUpperCase().contains('EGX')) {
-          continue;
-        }
-        if (EgxSymbol.exchangeOf(ticker).isNotEmpty &&
-            !EgxSymbol.isEgx(ticker)) {
-          continue;
-        }
 
-        final activeMap = raw['active'] is Map ? raw['active'] as Map : raw;
-        final rawPrice = activeMap['c'] ?? raw['c'] ?? raw['price'] ?? raw['last'];
-        final price = rawPrice is num
-            ? rawPrice.toDouble()
-            : double.tryParse((rawPrice ?? '').toString()) ?? 0.0;
-        if (price > 0) {
-          pricesBySymbol[EgxSymbol.qualify(ticker)] = price;
+      // 1. LiveSocket-first check (works 24/7 all week, matching in-app live prices)
+      try {
+        final socketSnapshots = await LiveSocketService.fetchSnapshotBatch(
+          symbols,
+          timeout: const Duration(seconds: 4),
+        );
+        for (final entry in socketSnapshots.entries) {
+          if (entry.value.price > 0) {
+            pricesBySymbol[EgxSymbol.qualify(entry.key)] = entry.value.price;
+          }
+        }
+      } catch (_) {}
+
+      // 2. REST API fallback ONLY for symbols with no WebSocket response
+      final missingSymbols =
+          symbols.where((s) => !pricesBySymbol.containsKey(s)).toList();
+
+      if (missingSymbols.isNotEmpty) {
+        final data = await ApiClient.get(
+          ApiEndpoints.latest(
+            symbol: missingSymbols.join(','),
+            getProfile: false,
+            type: 'stock',
+            subType: 'common',
+          ),
+          forceRefresh: true,
+          cacheTtl: Duration.zero,
+        );
+
+        final resp = data['response'];
+        if (resp is List && resp.isNotEmpty) {
+          for (final raw in resp.whereType<Map>()) {
+            final ticker =
+                (raw['ticker'] ?? raw['symbol'] ?? raw['s'] ?? '')
+                    .toString()
+                    .trim();
+            if (ticker.isEmpty) continue;
+            final exchange = (raw['exchange'] ?? '').toString();
+            if (exchange.isNotEmpty &&
+                !exchange.toUpperCase().contains('EGX')) {
+              continue;
+            }
+            if (EgxSymbol.exchangeOf(ticker).isNotEmpty &&
+                !EgxSymbol.isEgx(ticker)) {
+              continue;
+            }
+
+            final activeMap = raw['active'] is Map ? raw['active'] as Map : raw;
+            final rawPrice =
+                activeMap['c'] ?? raw['c'] ?? raw['price'] ?? raw['last'];
+            final price = rawPrice is num
+                ? rawPrice.toDouble()
+                : double.tryParse((rawPrice ?? '').toString()) ?? 0.0;
+            if (price > 0) {
+              pricesBySymbol.putIfAbsent(
+                EgxSymbol.qualify(ticker),
+                () => price,
+              );
+            }
+          }
         }
       }
 

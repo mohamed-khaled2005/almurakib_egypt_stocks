@@ -5,10 +5,12 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../core/services/favorites_service.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
 import '../core/utils/egx_symbol.dart';
 import '../providers/app_manager_provider.dart';
 import '../screens/notifications_screen.dart';
+import '../services/background_price_alerts_worker.dart';
 import '../services/push_notification_service.dart';
 
 class AppManagerLifecycleObserver extends StatefulWidget {
@@ -57,11 +59,12 @@ class _AppManagerLifecycleObserverState
     }
 
     if (state == AppLifecycleState.resumed) {
+      LiveSocketService.instance.ensureConnected();
       manager.startSessionIfNeeded();
       manager.startAutoRefresh();
       manager.refreshManagedContent(force: false);
       unawaited(PriceAlertsService.instance.reloadFromStorage());
-      unawaited(PriceAlertsService.instance.syncWithRemote());
+      unawaited(PriceAlertsService.instance.pullAndSyncWithRemote());
       unawaited(NotificationsScreen.syncUnreadCountFromStorage());
       unawaited(PushNotificationService.instance.syncDefaultTopicsIfNeeded());
       unawaited(manager.syncPushToken());
@@ -70,6 +73,11 @@ class _AppManagerLifecycleObserverState
         state == AppLifecycleState.detached) {
       manager.stopAutoRefresh();
       manager.endSession();
+      final hasActiveAlerts = PriceAlertsService.instance.alerts
+          .any((a) => a.isActive && !a.isTriggered);
+      if (hasActiveAlerts) {
+        unawaited(BackgroundPriceAlertsWorker.scheduleOneOffCheck());
+      }
     }
   }
 

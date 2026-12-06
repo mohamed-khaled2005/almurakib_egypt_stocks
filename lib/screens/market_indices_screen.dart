@@ -1059,12 +1059,9 @@ class MarketIndexDetailScreen extends StatelessWidget {
               ],
             ),
           ),
-          const SafeArea(
-            top: false,
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
-              child: AdBannerCard(),
-            ),
+          const AdBannerCard(
+            safeAreaBottom: true,
+            padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
           ),
         ],
       ),

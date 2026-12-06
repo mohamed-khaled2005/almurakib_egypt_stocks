@@ -885,6 +885,8 @@ class AppManagerApiService {
     required String deviceId,
     required String platform,
     required List<Map<String, dynamic>> alerts,
+    List<String> deletedIds = const <String>[],
+    bool mergeOnly = true,
     String? pushToken,
     String? token,
   }) async {
@@ -896,6 +898,8 @@ class AppManagerApiService {
         'app_slug': AppManagerConfig.appSlug,
         'device_id': deviceId,
         'platform': platform,
+        'merge_only': mergeOnly,
+        'deleted_ids': deletedIds,
         if (pushToken != null && pushToken.trim().isNotEmpty)
           'push_token': pushToken.trim(),
         'alerts': alerts,

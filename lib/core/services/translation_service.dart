@@ -194,6 +194,52 @@ class TranslationService {
   static bool get hasManagedIndices => _managedIndicesList.isNotEmpty;
   static bool get hasManagedStocks => _allowedStockSymbols.isNotEmpty;
 
+  static List<ManagedIndexData> _deduplicateManagedIndices(
+    Iterable<ManagedIndexData> items,
+  ) {
+    final grouped = <String, ManagedIndexData>{};
+    for (final item in items) {
+      if (item.symbol.isEmpty || !EgxSymbol.isEgxIndex(item.symbol)) continue;
+      final key = normalizeIndexKey(item.symbol);
+      if (key.isEmpty) continue;
+      final canonicalSymbol = EgxSymbol.qualify(item.symbol);
+      final existing = grouped[key];
+      if (existing == null) {
+        grouped[key] = ManagedIndexData(
+          symbol: canonicalSymbol,
+          nameEn: item.nameEn.trim().isNotEmpty ? item.nameEn.trim() : canonicalSymbol,
+          nameAr: item.nameAr.trim(),
+        );
+        continue;
+      }
+
+      final mergedAr = existing.nameAr.trim().isNotEmpty
+          ? existing.nameAr.trim()
+          : item.nameAr.trim();
+      final existingEn = existing.nameEn.trim();
+      final candidateEn = item.nameEn.trim();
+      final existingLooksRaw = existingEn.isEmpty ||
+          existingEn.contains(':') ||
+          !existingEn.contains(' ');
+      final candidateLooksBetter = candidateEn.isNotEmpty &&
+          !candidateEn.contains(':') &&
+          candidateEn.contains(' ');
+      final mergedEn = (existingLooksRaw && candidateLooksBetter)
+          ? candidateEn
+          : (existingEn.isNotEmpty ? existingEn : candidateEn);
+      final preferredSymbol = item.symbol.toUpperCase().contains('EWI')
+          ? canonicalSymbol
+          : existing.symbol;
+
+      grouped[key] = ManagedIndexData(
+        symbol: preferredSymbol,
+        nameEn: mergedEn,
+        nameAr: mergedAr,
+      );
+    }
+    return grouped.values.toList();
+  }
+
   /// تطبيع رمز المؤشر للمقارنة بدون بادئات أو لواحق
   static String normalizeIndexKey(String s) {
     var norm = s.trim().toUpperCase();
@@ -480,11 +526,11 @@ class TranslationService {
         try {
           final decoded = jsonDecode(cachedManagedJson);
           if (decoded is List) {
-            _managedIndicesList = decoded
-                .whereType<Map>()
-                .map((e) => ManagedIndexData.fromJson(Map<String, dynamic>.from(e)))
-                .where((e) => e.symbol.isNotEmpty && EgxSymbol.isEgxIndex(e.symbol))
-                .toList();
+            _managedIndicesList = _deduplicateManagedIndices(
+              decoded
+                  .whereType<Map>()
+                  .map((e) => ManagedIndexData.fromJson(Map<String, dynamic>.from(e))),
+            );
           }
         } catch (_) {}
       }
@@ -492,10 +538,10 @@ class TranslationService {
       if (_managedIndicesList.isEmpty) {
         final cachedIndices = prefs.getStringList(_indicesPrefsKey);
         if (cachedIndices != null && cachedIndices.isNotEmpty) {
-          _managedIndicesList = cachedIndices
-              .where((s) => EgxSymbol.isEgxIndex(s))
-              .map((s) => ManagedIndexData(symbol: s, nameEn: s, nameAr: ''))
-              .toList();
+          _managedIndicesList = _deduplicateManagedIndices(
+            cachedIndices
+                .map((s) => ManagedIndexData(symbol: s, nameEn: s, nameAr: '')),
+          );
         }
       }
 
@@ -579,10 +625,9 @@ class TranslationService {
     }
 
     if (managedIndices != null) {
-      _managedIndicesList = managedIndices
-          .map((m) => ManagedIndexData.fromJson(m))
-          .where((m) => m.symbol.isNotEmpty && EgxSymbol.isEgxIndex(m.symbol))
-          .toList();
+      _managedIndicesList = _deduplicateManagedIndices(
+        managedIndices.map((m) => ManagedIndexData.fromJson(m)),
+      );
       try {
         final encoded = jsonEncode(
           _managedIndicesList.map((m) => m.toJson()).toList(),

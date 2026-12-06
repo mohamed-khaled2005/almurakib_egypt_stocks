@@ -249,10 +249,10 @@ class _StockDetailScreenState extends State<StockDetailScreen>
 
   void _loadProtectedContent() {
     _checkFavorite();
-    // Minimal entry requests: fresh stock data (uses 30s cache if passed fresh) + 1 unified history call
+    // WebSocket-first subscription runs immediately before REST detail fallback
+    _subscribeLiveSocket();
     _loadStockFresh();
     _loadYearHistoryOnce();
-    _subscribeLiveSocket();
   }
 
   Future<void> _loadPivotPoints({bool forceRefresh = false}) async {
@@ -418,7 +418,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
       }
       if (mounted) {
         setState(() {
-          _stock = fresh;
+          _stock = StockService.mergeLatestSocketQuote(fresh);
         });
       }
     } catch (_) {}

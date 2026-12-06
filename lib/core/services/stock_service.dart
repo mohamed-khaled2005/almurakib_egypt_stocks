@@ -150,6 +150,30 @@ class StockService {
     return null;
   }
 
+  static StockModel? _buildSocketBackedStock(
+    String rawSymbol,
+    LivePriceUpdate live,
+  ) {
+    if (live.price <= 0) return null;
+    final canonical = EgxSymbol.qualify(rawSymbol);
+    if (canonical.isEmpty || !EgxSymbol.isEgx(canonical)) return null;
+    final shortId = EgxSymbol.stripExchange(canonical);
+    final arName =
+        TranslationService.getArabicNameDirect(id: shortId, symbol: canonical);
+    final cachedProfile = _companyProfileCache[canonical]?.value;
+
+    return StockModel.fromLivePriceUpdate(
+      live,
+      arabicName: (arName != null && arName.trim().isNotEmpty)
+          ? arName.trim()
+          : cachedProfile?.nameAr,
+      englishName: cachedProfile?.name,
+      selfLogo: cachedProfile?.selfLogo,
+      sector: cachedProfile?.sector,
+      isin: cachedProfile?.isin,
+    );
+  }
+
   static List<StockModel> resolveCachedSymbols(List<String> symbols) {
     if (symbols.isEmpty) return const <StockModel>[];
     ensureSocketCacheBinding();
@@ -158,6 +182,14 @@ class StockService {
       final found = _findCachedSymbol(sym);
       if (found != null) {
         resolved.add(mergeLatestSocketQuote(found));
+        continue;
+      }
+      final live = LiveSocketService.instance.getLatestPrice(sym);
+      if (live != null && live.price > 0) {
+        final built = _buildSocketBackedStock(sym, live);
+        if (built != null) {
+          resolved.add(built);
+        }
       }
     }
     return resolved;
@@ -493,92 +525,136 @@ class StockService {
         symbols.where((s) => TranslationService.isStockAllowed(s)).toList();
     if (allowedSymbols.isEmpty) return [];
 
-    // Ensure stocks cache exists so logos & cached prices avoid duplicate calls
-    if (_stocksCache == null || _stocksCache!.isEmpty) {
-      try {
-        await getStocksList();
-      } catch (_) {}
-    }
-
-    final socketLive = LiveSocketService.instance.isAuthenticated;
-    final canServeFromCache =
-        !forceRefresh && (hasFreshStocksCache || socketLive);
+    // 1. LiveSocket-first: immediately subscribe requested symbols and wait
+    // briefly for real-time snapshots when the socket is active.
+    await LiveSocketService.instance.subscribeAndAwaitQuotes(allowedSymbols);
 
     final resolvedByKey = <String, StockModel>{};
     final missingSymbols = <String>[];
 
-    for (final sym in allowedSymbols) {
-      final cached = canServeFromCache ? _findCachedSymbol(sym) : null;
-      if (cached != null) {
-        resolvedByKey[EgxSymbol.qualify(sym)] = mergeLatestSocketQuote(cached);
-      } else {
-        missingSymbols.add(sym);
+    void resolveFromSocketAndCache(List<String> targets) {
+      missingSymbols.clear();
+      final socketLive = LiveSocketService.instance.isAuthenticated;
+      final canServeFromCache =
+          !forceRefresh && (hasFreshStocksCache || socketLive);
+
+      for (final sym in targets) {
+        final key = EgxSymbol.qualify(sym);
+        final live = LiveSocketService.instance.getLatestPrice(sym);
+        final cached = _findCachedSymbol(sym);
+
+        if (live != null && live.price > 0) {
+          if (cached != null) {
+            resolvedByKey[key] = cached.applyLiveUpdate(live);
+          } else {
+            final built = _buildSocketBackedStock(sym, live);
+            if (built != null) {
+              resolvedByKey[key] = built;
+            }
+          }
+          if (resolvedByKey.containsKey(key)) continue;
+        }
+
+        if (canServeFromCache && cached != null) {
+          resolvedByKey[key] = mergeLatestSocketQuote(cached);
+        } else {
+          missingSymbols.add(sym);
+        }
       }
     }
 
+    resolveFromSocketAndCache(allowedSymbols);
+
     if (missingSymbols.isEmpty) {
-      final cachedMatches = allowedSymbols
+      final matches = allowedSymbols
           .map((s) => resolvedByKey[EgxSymbol.qualify(s)])
           .whereType<StockModel>()
           .toList();
       LiveSocketService.instance.subscribeBatch(
-        cachedMatches
-            .where((s) => s.canUseWebSocket)
-            .map((s) => s.symbol)
-            .toList(),
+        matches.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
       );
-      return cachedMatches;
+      return matches;
     }
 
-    final joined = missingSymbols.map(EgxSymbol.qualify).join(',');
-    final data = await ApiClient.get(
-      ApiEndpoints.latest(
-        symbol: joined,
-        getProfile: true,
-        type: 'stock',
-        subType: 'common',
-      ),
-      forceRefresh: forceRefresh,
-    );
+    // 2. Cold-start batched market load fallback (populations logos & full list in 1 call)
+    if (_stocksCache == null || _stocksCache!.isEmpty) {
+      try {
+        await getStocksList();
+        resolveFromSocketAndCache(allowedSymbols);
+      } catch (_) {}
+    }
 
-    LastUpdateService.updateFromApi(data);
+    if (missingSymbols.isEmpty) {
+      final matches = allowedSymbols
+          .map((s) => resolvedByKey[EgxSymbol.qualify(s)])
+          .whereType<StockModel>()
+          .toList();
+      LiveSocketService.instance.subscribeBatch(
+        matches.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
+      );
+      return matches;
+    }
 
-    final stocks = _parseStocks(data);
-    final attached = await attachArabicNames(stocks);
+    // 3. REST API fallback strictly for symbols missing from WebSocket & cache
+    try {
+      final joined = missingSymbols.map(EgxSymbol.qualify).join(',');
+      final data = await ApiClient.get(
+        ApiEndpoints.latest(
+          symbol: joined,
+          getProfile: true,
+          type: 'stock',
+          subType: 'common',
+        ),
+        forceRefresh: forceRefresh,
+      );
 
-    // Enrich with selfLogo from _stocksCache if missing & merge socket quote
-    final enriched = attached.map((s) {
-      var item = s;
-      if ((item.selfLogo == null || item.selfLogo!.trim().isEmpty) &&
-          _stocksCache != null &&
-          _stocksCache!.isNotEmpty) {
-        for (final cached in _stocksCache!) {
-          if (_matchesSymbolOrId(cached, item.symbol) ||
-              _matchesSymbolOrId(cached, item.id)) {
-            if (cached.selfLogo != null && cached.selfLogo!.trim().isNotEmpty) {
-              item = item.copyWith(selfLogo: cached.selfLogo);
-              break;
+      LastUpdateService.updateFromApi(data);
+
+      final stocks = _parseStocks(data);
+      final attached = await attachArabicNames(stocks);
+
+      // Enrich with selfLogo from _stocksCache if missing & merge socket quote
+      final enriched = attached.map((s) {
+        var item = s;
+        if ((item.selfLogo == null || item.selfLogo!.trim().isEmpty) &&
+            _stocksCache != null &&
+            _stocksCache!.isNotEmpty) {
+          for (final cached in _stocksCache!) {
+            if (_matchesSymbolOrId(cached, item.symbol) ||
+                _matchesSymbolOrId(cached, item.id)) {
+              if (cached.selfLogo != null &&
+                  cached.selfLogo!.trim().isNotEmpty) {
+                item = item.copyWith(selfLogo: cached.selfLogo);
+                break;
+              }
             }
           }
         }
-      }
-      return mergeLatestSocketQuote(item);
-    }).toList();
+        return mergeLatestSocketQuote(item);
+      }).toList();
 
-    for (final s in enriched) {
-      if (TranslationService.isStockAllowed(s.symbol, s.id)) {
-        _cacheDetailAndProfile(s);
-        resolvedByKey[EgxSymbol.qualify(s.symbol)] = s;
+      for (final s in enriched) {
+        if (TranslationService.isStockAllowed(s.symbol, s.id)) {
+          _cacheDetailAndProfile(s);
+          resolvedByKey[EgxSymbol.qualify(s.symbol)] = s;
+        }
+      }
+    } catch (_) {
+      // Keep any socket-resolved or stale cached symbols even if REST fallback fails
+      for (final sym in missingSymbols) {
+        final key = EgxSymbol.qualify(sym);
+        if (!resolvedByKey.containsKey(key)) {
+          final stale = _findCachedSymbol(sym);
+          if (stale != null) {
+            resolvedByKey[key] = mergeLatestSocketQuote(stale);
+          }
+        }
       }
     }
 
     final combined = <StockModel>[];
     for (final sym in allowedSymbols) {
-      final match = resolvedByKey[EgxSymbol.qualify(sym)] ??
-          enriched.cast<StockModel?>().firstWhere(
-                (s) => s != null && s.matchesSymbol(sym),
-                orElse: () => null,
-              );
+      final match = resolvedByKey[EgxSymbol.qualify(sym)];
       if (match != null &&
           TranslationService.isStockAllowed(match.symbol, match.id)) {
         combined.add(match);
@@ -645,6 +721,18 @@ class StockService {
       if (page == 1 && _stocksCache != null && _stocksCache!.isNotEmpty) {
         final merged = mergeLatestSocketQuotes(_stocksCache!);
         return perPage < merged.length ? merged.take(perPage).toList() : merged;
+      }
+      if (page == 1) {
+        final socketFallback = LiveSocketService.instance.latestUpdatesSnapshot
+            .map((u) => _buildSocketBackedStock(u.symbol, u))
+            .whereType<StockModel>()
+            .where((s) => TranslationService.isStockAllowed(s.symbol, s.id))
+            .toList();
+        if (socketFallback.isNotEmpty) {
+          return perPage < socketFallback.length
+              ? socketFallback.take(perPage).toList()
+              : socketFallback;
+        }
       }
       rethrow;
     } finally {
@@ -811,6 +899,21 @@ class StockService {
     final now = DateTime.now();
 
     if (!forceRefresh) {
+      final liveQuote = (seed == null || seed.canUseWebSocket)
+          ? LiveSocketService.instance.getLatestPrice(canonical)
+          : null;
+      if (liveQuote != null && liveQuote.price > 0) {
+        final base = _stockDetailCache[canonical]?.value ??
+            _findCachedSymbol(canonical) ??
+            seed;
+        if (base != null && base.canUseWebSocket) {
+          final updated = base.applyLiveUpdate(liveQuote);
+          _cacheDetailAndProfile(updated);
+          LiveSocketService.instance.subscribe(updated.symbol);
+          return updated;
+        }
+      }
+
       final cached = _stockDetailCache[canonical];
       final isLiveOrFresh = cached != null &&
           cached.value.price > 0 &&

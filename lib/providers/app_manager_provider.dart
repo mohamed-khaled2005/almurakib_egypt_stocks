@@ -183,8 +183,16 @@ class AppManagerProvider with ChangeNotifier {
 
       FavoritesService.bindSyncHandler(
           (favorites) => syncFavoriteStocks(favorites));
+      PriceAlertsService.bindRemotePullHandler(
+          () => pullPriceAlertsFromServer());
       PriceAlertsService.bindRemoteSyncHandler(
           (serialized) => syncPriceAlertsToServer(serialized));
+      PriceAlertsService.bindRemoteSyncWithDeletesHandler(
+        (serialized, deletedIds) => syncPriceAlertsToServer(
+          serialized,
+          deletedIds: deletedIds,
+        ),
+      );
 
       if (_token != null && _token!.isNotEmpty) {
         try {
@@ -192,6 +200,7 @@ class AppManagerProvider with ChangeNotifier {
           await _syncPhoneRequirementProgressForCurrentUser(prefs);
           await _pullPreferencesFromServer();
           await syncPushToken();
+          await PriceAlertsService.instance.pullAndSyncWithRemote();
         } catch (_) {
           await _clearAuth(prefs);
         }
@@ -490,6 +499,7 @@ class AppManagerProvider with ChangeNotifier {
       } catch (_) {}
 
       final prefs = await SharedPreferences.getInstance();
+      await PriceAlertsService.instance.clearLocalForLogout();
       await _clearAuth(prefs);
       await endSession();
       await refreshAd();
@@ -566,6 +576,7 @@ class AppManagerProvider with ChangeNotifier {
       } catch (_) {}
 
       final prefs = await SharedPreferences.getInstance();
+      await PriceAlertsService.instance.clearLocalForLogout();
       await _clearAuth(prefs);
       await endSession();
       await refreshAd();
@@ -811,25 +822,26 @@ class AppManagerProvider with ChangeNotifier {
     }
 
     try {
+      final resolvedDeviceId = await _ensureDeviceId();
       if (isAuthenticated) {
         await _api.registerPushToken(
           token: _token!,
           platform: _platformName(),
           pushToken: cleaned,
           provider: 'fcm',
-          deviceId: _deviceId,
+          deviceId: resolvedDeviceId,
         );
       } else {
         await _api.registerGuestPushToken(
           platform: _platformName(),
           pushToken: cleaned,
           provider: 'fcm',
-          deviceId: _deviceId,
+          deviceId: resolvedDeviceId,
         );
       }
       _lastSyncedPushToken = cleaned;
       _lastSyncedPushAuth = isAuthenticated;
-      unawaited(PriceAlertsService.instance.syncWithRemote());
+      unawaited(PriceAlertsService.instance.pullAndSyncWithRemote());
     } catch (_) {
       // Non-blocking path.
     }
@@ -849,22 +861,33 @@ class AppManagerProvider with ChangeNotifier {
     return id;
   }
 
+  Future<List<Map<String, dynamic>>> pullPriceAlertsFromServer() async {
+    final deviceId = await _ensureDeviceId();
+    return _api.getPriceAlerts(
+      deviceId: deviceId,
+      token: _token,
+    );
+  }
+
   Future<List<Map<String, dynamic>>> syncPriceAlertsToServer(
-    List<Map<String, dynamic>> serializedAlerts,
-  ) async {
+    List<Map<String, dynamic>> serializedAlerts, {
+    List<String> deletedIds = const <String>[],
+  }) async {
     final deviceId = await _ensureDeviceId();
     final platform = _platformName();
     String? pushToken;
     try {
       pushToken = await PushNotificationService.instance
           .getToken()
-          .timeout(const Duration(seconds: 4), onTimeout: () => null);
+          .timeout(const Duration(seconds: 6), onTimeout: () => null);
     } catch (_) {}
 
     final remoteAlerts = await _api.syncPriceAlerts(
       deviceId: deviceId,
       platform: platform,
       alerts: serializedAlerts,
+      deletedIds: deletedIds,
+      mergeOnly: true,
       pushToken: pushToken,
       token: _token,
     );
@@ -1032,7 +1055,8 @@ class AppManagerProvider with ChangeNotifier {
     await refreshAd();
     await refreshRemoteUiConfig();
     await trackEvent(eventName: eventName);
-    await syncPushToken();
+    await syncPushToken(force: true);
+    await PriceAlertsService.instance.pullAndSyncWithRemote();
     notifyListeners();
   }
 

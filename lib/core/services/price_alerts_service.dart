@@ -74,22 +74,35 @@ class StockPriceAlert {
   }
 
   factory StockPriceAlert.fromJson(Map<String, dynamic> json) {
+    final rawId = (json['id'] ?? json['client_alert_id'] ?? '').toString().trim();
+    final rawTarget = json['targetPrice'] ?? json['target_price'] ?? 0.0;
+    final rawStockName = (json['stockName'] ?? json['stock_name'] ?? '').toString();
+    final rawActive = json.containsKey('isActive')
+        ? json['isActive']
+        : json['is_active'];
+    final rawTriggered = json.containsKey('isTriggered')
+        ? json['isTriggered']
+        : json['is_triggered'];
+    final rawCreated = json['createdAt'] ?? json['created_at'];
+    final rawTriggeredAt = json['triggeredAt'] ?? json['triggered_at'];
+
     return StockPriceAlert(
-      id: (json['id'] ?? '').toString(),
+      id: rawId,
       symbol: EgxSymbol.qualify((json['symbol'] ?? '').toString()),
-      stockName: (json['stockName'] ?? '').toString(),
-      targetPrice: (json['targetPrice'] is num)
-          ? (json['targetPrice'] as num).toDouble()
-          : double.tryParse(json['targetPrice'].toString()) ?? 0.0,
+      stockName: rawStockName.isNotEmpty
+          ? rawStockName
+          : EgxSymbol.stripExchange((json['symbol'] ?? '').toString()),
+      targetPrice: (rawTarget is num)
+          ? rawTarget.toDouble()
+          : double.tryParse(rawTarget.toString()) ?? 0.0,
       direction: json['direction'] == 'below'
           ? AlertDirection.below
           : AlertDirection.above,
-      isActive: json['isActive'] != false,
-      isTriggered: json['isTriggered'] == true,
-      createdAt: DateTime.tryParse(json['createdAt']?.toString() ?? '') ??
-          DateTime.now(),
-      triggeredAt: json['triggeredAt'] != null
-          ? DateTime.tryParse(json['triggeredAt'].toString())
+      isActive: rawActive != false,
+      isTriggered: rawTriggered == true,
+      createdAt: DateTime.tryParse(rawCreated?.toString() ?? '') ?? DateTime.now(),
+      triggeredAt: rawTriggeredAt != null
+          ? DateTime.tryParse(rawTriggeredAt.toString())
           : null,
     );
   }
@@ -100,9 +113,20 @@ class PriceAlertsService {
   static final PriceAlertsService instance = PriceAlertsService._();
 
   static Future<void> Function(bool hasActiveAlerts)? onActiveAlertsChanged;
+  static Future<List<Map<String, dynamic>>> Function()? _remotePullHandler;
   static Future<List<Map<String, dynamic>>> Function(
     List<Map<String, dynamic>> serializedAlerts,
   )? _remoteSyncHandler;
+  static Future<List<Map<String, dynamic>>> Function(
+    List<Map<String, dynamic>> serializedAlerts,
+    List<String> deletedIds,
+  )? _remoteSyncWithDeletesHandler;
+
+  static void bindRemotePullHandler(
+    Future<List<Map<String, dynamic>>> Function()? handler,
+  ) {
+    _remotePullHandler = handler;
+  }
 
   static void bindRemoteSyncHandler(
     Future<List<Map<String, dynamic>>> Function(
@@ -112,18 +136,40 @@ class PriceAlertsService {
     _remoteSyncHandler = handler;
   }
 
+  static void bindRemoteSyncWithDeletesHandler(
+    Future<List<Map<String, dynamic>>> Function(
+      List<Map<String, dynamic>> serializedAlerts,
+      List<String> deletedIds,
+    )? handler,
+  ) {
+    _remoteSyncWithDeletesHandler = handler;
+  }
+
   static const String _storageKey = 'stock_price_alerts_v1';
+  static const String _deletedStorageKey = 'stock_price_alerts_deleted_v1';
   final ValueNotifier<List<StockPriceAlert>> alertsNotifier =
       ValueNotifier<List<StockPriceAlert>>(<StockPriceAlert>[]);
 
   bool _initialized = false;
   bool _reconcilingRemote = false;
+  bool _hasPulledRemote = false;
+  Future<void>? _syncInFlight;
+  bool _syncQueued = false;
+  final Set<String> _pendingDeletedIds = <String>{};
+  final Set<String> _queuedRearmedIds = <String>{};
 
   @visibleForTesting
   void resetForTest() {
     _initialized = false;
     _reconcilingRemote = false;
+    _hasPulledRemote = false;
+    _syncInFlight = null;
+    _syncQueued = false;
+    _pendingDeletedIds.clear();
+    _queuedRearmedIds.clear();
+    _remotePullHandler = null;
     _remoteSyncHandler = null;
+    _remoteSyncWithDeletesHandler = null;
     onActiveAlertsChanged = null;
     alertsNotifier.value = <StockPriceAlert>[];
   }
@@ -134,16 +180,34 @@ class PriceAlertsService {
 
     await _loadAlerts();
     LiveSocketService.instance.addPriceAlertListener(_onLivePriceReceived);
-    await syncWithRemote();
+    await pullAndSyncWithRemote();
   }
 
   Future<void> reloadFromStorage() async {
     await _loadAlerts();
   }
 
+  Future<void> clearLocalForLogout() async {
+    _hasPulledRemote = false;
+    _pendingDeletedIds.clear();
+    _queuedRearmedIds.clear();
+    alertsNotifier.value = <StockPriceAlert>[];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_storageKey);
+      await prefs.remove(_deletedStorageKey);
+    } catch (_) {}
+    await onActiveAlertsChanged?.call(false);
+  }
+
   Future<void> _loadAlerts() async {
     try {
       final prefs = await SharedPreferences.getInstance();
+      final rawDeleted = prefs.getStringList(_deletedStorageKey) ?? <String>[];
+      _pendingDeletedIds
+        ..clear()
+        ..addAll(rawDeleted.map((e) => e.trim()).where((e) => e.isNotEmpty));
+
       final rawList = prefs.getStringList(_storageKey) ?? <String>[];
       final alerts = <StockPriceAlert>[];
       for (final item in rawList) {
@@ -168,6 +232,20 @@ class PriceAlertsService {
     } catch (_) {}
   }
 
+  Future<void> _persistDeletedIds() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_pendingDeletedIds.isEmpty) {
+        await prefs.remove(_deletedStorageKey);
+      } else {
+        await prefs.setStringList(
+          _deletedStorageKey,
+          _pendingDeletedIds.toList(),
+        );
+      }
+    } catch (_) {}
+  }
+
   Future<void> _saveAlerts(
     List<StockPriceAlert> alerts, {
     bool syncRemote = true,
@@ -179,8 +257,15 @@ class PriceAlertsService {
       final stringList = alerts.map((a) => jsonEncode(a.toJson())).toList();
       await prefs.setStringList(_storageKey, stringList);
     } catch (_) {}
-    final hasActive = alerts.any((a) => a.isActive && !a.isTriggered);
-    await onActiveAlertsChanged?.call(hasActive);
+    final activeSymbols = alerts
+        .where((a) => a.isActive && !a.isTriggered)
+        .map((a) => a.symbol)
+        .toSet()
+        .toList();
+    if (activeSymbols.isNotEmpty) {
+      LiveSocketService.instance.subscribeBatch(activeSymbols);
+    }
+    await onActiveAlertsChanged?.call(activeSymbols.isNotEmpty);
     if (syncRemote && !_reconcilingRemote) {
       await syncWithRemote(rearmedIds: rearmedIds);
     }
@@ -204,35 +289,102 @@ class PriceAlertsService {
         .toList();
   }
 
-  Future<void> syncWithRemote({
+  Future<void> pullAndSyncWithRemote({
     Set<String> rearmedIds = const <String>{},
   }) async {
-    final handler = _remoteSyncHandler;
-    if (handler == null || _reconcilingRemote) return;
+    await syncWithRemote(rearmedIds: rearmedIds, forcePull: true);
+  }
+
+  Future<void> syncWithRemote({
+    Set<String> rearmedIds = const <String>{},
+    bool forcePull = false,
+  }) async {
+    final hasAnySyncHandler =
+        _remoteSyncWithDeletesHandler != null || _remoteSyncHandler != null;
+    if (!hasAnySyncHandler && _remotePullHandler == null) return;
+
+    _queuedRearmedIds.addAll(rearmedIds);
+    if (_syncInFlight != null) {
+      _syncQueued = true;
+      return _syncInFlight;
+    }
+
+    final future = _runSyncCycle(forcePull: forcePull);
+    _syncInFlight = future;
     try {
-      final payload =
-          _serializeForRemote(alertsNotifier.value, rearmedIds: rearmedIds);
-      final remoteAlerts =
-          await handler(payload).timeout(const Duration(seconds: 8));
-      await reconcileServerAlerts(remoteAlerts);
-    } catch (_) {
-      // Offline/transient failure still persists locally & retries next resume/sync.
+      await future;
+    } finally {
+      if (identical(_syncInFlight, future)) {
+        _syncInFlight = null;
+      }
     }
   }
 
+  Future<void> _runSyncCycle({required bool forcePull}) async {
+    var shouldPull = forcePull || !_hasPulledRemote;
+    do {
+      _syncQueued = false;
+      final rearmed = Set<String>.from(_queuedRearmedIds);
+      _queuedRearmedIds.clear();
+
+      try {
+        final pullHandler = _remotePullHandler;
+        if (shouldPull && pullHandler != null) {
+          final pulled =
+              await pullHandler().timeout(const Duration(seconds: 15));
+          await reconcileServerAlerts(pulled, additive: true);
+          _hasPulledRemote = true;
+        } else if (pullHandler == null) {
+          _hasPulledRemote = true;
+        }
+        shouldPull = false;
+
+        final payload =
+            _serializeForRemote(alertsNotifier.value, rearmedIds: rearmed);
+        final deletedBatch = _pendingDeletedIds.toList();
+
+        List<Map<String, dynamic>> remoteAlerts;
+        if (_remoteSyncWithDeletesHandler != null) {
+          remoteAlerts = await _remoteSyncWithDeletesHandler!(
+            payload,
+            deletedBatch,
+          ).timeout(const Duration(seconds: 15));
+        } else if (_remoteSyncHandler != null) {
+          remoteAlerts = await _remoteSyncHandler!(payload)
+              .timeout(const Duration(seconds: 15));
+        } else {
+          remoteAlerts = const <Map<String, dynamic>>[];
+        }
+
+        if (deletedBatch.isNotEmpty) {
+          _pendingDeletedIds.removeAll(deletedBatch);
+          await _persistDeletedIds();
+        }
+        await reconcileServerAlerts(remoteAlerts, additive: true);
+      } catch (_) {
+        // Offline/transient failure still persists locally & retries next resume/sync.
+      }
+    } while (_syncQueued);
+  }
+
   Future<void> reconcileServerAlerts(
-    List<Map<String, dynamic>> serverAlerts,
-  ) async {
+    List<Map<String, dynamic>> serverAlerts, {
+    bool additive = true,
+  }) async {
     if (serverAlerts.isEmpty || _reconcilingRemote) return;
     _reconcilingRemote = true;
     try {
-      final byId = <String, Map<String, dynamic>>{
-        for (final row in serverAlerts)
-          if ((row['client_alert_id'] ?? '').toString().trim().isNotEmpty)
-            row['client_alert_id'].toString().trim(): row,
-      };
+      final byId = <String, Map<String, dynamic>>{};
+      final orderedServerIds = <String>[];
+      for (final row in serverAlerts) {
+        final id = (row['client_alert_id'] ?? row['id'] ?? '').toString().trim();
+        if (id.isEmpty) continue;
+        byId[id] = row;
+        orderedServerIds.add(id);
+      }
 
       final current = List<StockPriceAlert>.from(alertsNotifier.value);
+      final localIds = <String>{for (final a in current) a.id};
       var modified = false;
 
       for (var i = 0; i < current.length; i++) {
@@ -272,6 +424,24 @@ class PriceAlertsService {
               isRead: false,
             ),
           );
+        }
+      }
+
+      if (additive) {
+        for (final id in orderedServerIds) {
+          if (localIds.contains(id) || _pendingDeletedIds.contains(id)) {
+            continue;
+          }
+          final remote = byId[id];
+          if (remote == null) continue;
+          final parsed = StockPriceAlert.fromJson(remote);
+          if (parsed.id.isNotEmpty &&
+              parsed.symbol.isNotEmpty &&
+              parsed.targetPrice > 0) {
+            current.add(parsed);
+            localIds.add(parsed.id);
+            modified = true;
+          }
         }
       }
 
@@ -339,6 +509,8 @@ class PriceAlertsService {
     final removedIndex = current.indexWhere((a) => a.id == id);
     if (removedIndex >= 0) {
       final removed = current.removeAt(removedIndex);
+      _pendingDeletedIds.add(removed.id);
+      await _persistDeletedIds();
       await _saveAlerts(current);
 
       final hasOther = current.any(
@@ -398,6 +570,12 @@ class PriceAlertsService {
   }
 
   Future<void> clearTriggered() async {
+    final removedIds = alertsNotifier.value
+        .where((a) => a.isTriggered)
+        .map((a) => a.id)
+        .where((id) => id.isNotEmpty);
+    _pendingDeletedIds.addAll(removedIds);
+    await _persistDeletedIds();
     final current = alertsNotifier.value.where((a) => !a.isTriggered).toList();
     await _saveAlerts(current);
   }

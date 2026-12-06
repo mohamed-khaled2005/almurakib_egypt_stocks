@@ -164,6 +164,53 @@ class StockModel {
     );
   }
 
+  factory StockModel.fromLivePriceUpdate(
+    LivePriceUpdate update, {
+    String? arabicName,
+    String? englishName,
+    String? selfLogo,
+    String? sector,
+    String? isin,
+  }) {
+    final canonical = EgxSymbol.qualify(update.symbol);
+    final shortId = EgxSymbol.stripExchange(canonical);
+    final resolvedPrev = update.previousClose ??
+        (update.change != null ? (update.price - update.change!) : null);
+    final resolvedChange = update.change ??
+        (resolvedPrev != null && resolvedPrev > 0
+            ? (update.price - resolvedPrev)
+            : 0.0);
+    final resolvedChangePct = update.changePercent ??
+        (resolvedPrev != null && resolvedPrev > 0
+            ? ((resolvedChange / resolvedPrev) * 100.0)
+            : 0.0);
+
+    return StockModel(
+      id: shortId.isNotEmpty ? shortId : canonical,
+      symbol: canonical,
+      name: (englishName != null && englishName.trim().isNotEmpty)
+          ? englishName.trim()
+          : (shortId.isNotEmpty ? shortId : canonical),
+      arabicName: arabicName,
+      selfLogo: selfLogo,
+      currency: 'EGP',
+      price: update.price,
+      change: resolvedChange,
+      changePercent: resolvedChangePct,
+      open: update.open,
+      high: update.high,
+      low: update.low,
+      volume: update.volume,
+      previousClose: resolvedPrev,
+      bid: update.bid,
+      ask: update.ask,
+      sector: sector,
+      isin: isin,
+      type: 'stock',
+      subType: 'common',
+    );
+  }
+
   static double _parseDouble(dynamic value) {
     if (value == null) return 0.0;
     if (value is num) return value.toDouble();

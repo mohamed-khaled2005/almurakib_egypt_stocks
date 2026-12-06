@@ -66,6 +66,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
 
+    final initialFavs = FavoritesService.favoritesNotifier.value;
+    if (initialFavs.isNotEmpty) {
+      LiveSocketService.instance.subscribeBatch(initialFavs.toList());
+    }
+
     _loadData();
   }
 
@@ -118,19 +123,12 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final targetSymbols = favoriteSymbols.take(4).toList();
-      final resolved = _matchFavoritesFromList(
-        targetSymbols,
-        _allStocks.isNotEmpty ? _allStocks : (cached ?? const <StockModel>[]),
-      );
-      List<StockModel> favStocks;
-      if (resolved.length == targetSymbols.length) {
-        favStocks = StockService.mergeLatestSocketQuotes(resolved);
-      } else {
-        favStocks = await StockService.getBySymbols(targetSymbols);
-      }
+      LiveSocketService.instance.subscribeBatch(targetSymbols);
+      final favStocks = await StockService.getBySymbols(targetSymbols);
 
       if (mounted) {
-        setState(() => _favoriteStocks = favStocks);
+        setState(() =>
+            _favoriteStocks = StockService.mergeLatestSocketQuotes(favStocks));
       }
     } catch (_) {}
   }
@@ -159,23 +157,28 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     try {
-      final indicesFuture = StockService.getMarketIndices(forceRefresh: forceRefresh);
+      final favSymbols = await FavoritesService.getFavorites();
+      if (favSymbols.isNotEmpty) {
+        LiveSocketService.instance.subscribeBatch(favSymbols);
+      }
+
+      final indicesFuture =
+          StockService.getMarketIndices(forceRefresh: forceRefresh);
       final allStocksFuture = StockService.getStocksList(
         perPage: 500,
         page: 1,
         forceRefresh: forceRefresh,
       );
-      final favFuture = FavoritesService.getFavorites();
 
       final results = await Future.wait([
         indicesFuture,
         allStocksFuture,
-        favFuture,
       ]);
 
       var indices = results[0] as List<MarketIndexModel>;
-      var allStocks = results[1] as List<StockModel>;
-      final favSymbols = results[2] as List<String>;
+      var allStocks = StockService.mergeLatestSocketQuotes(
+        results[1] as List<StockModel>,
+      );
 
       // Separate gainers and losers (price > 0 to avoid zero-price anomalies)
       final gainers = allStocks.where((s) => s.price > 0 && s.changePercent > 0).toList()
@@ -186,16 +189,14 @@ class _HomeScreenState extends State<HomeScreen> {
       List<StockModel> favStocks = [];
       if (favSymbols.isNotEmpty) {
         final topFavs = favSymbols.take(4).toList();
-        favStocks = StockService.resolveCachedSymbols(topFavs);
+        favStocks = await StockService.getBySymbols(
+          topFavs,
+          forceRefresh: forceRefresh,
+        );
         if (favStocks.length < topFavs.length) {
           favStocks = _matchFavoritesFromList(topFavs, allStocks);
         }
-        if (favStocks.length < topFavs.length) {
-          favStocks = await StockService.getBySymbols(
-            topFavs,
-            forceRefresh: forceRefresh,
-          );
-        }
+        favStocks = StockService.mergeLatestSocketQuotes(favStocks);
       }
 
       if (!mounted) return;
@@ -209,6 +210,23 @@ class _HomeScreenState extends State<HomeScreen> {
         _loading = false;
       });
     } catch (e) {
+      // Even if REST fails/times out, try rendering live WebSocket favorite prices cleanly.
+      try {
+        final favs = await FavoritesService.getFavorites();
+        if (favs.isNotEmpty) {
+          final topFavs = favs.take(4).toList();
+          await LiveSocketService.instance.subscribeAndAwaitQuotes(topFavs);
+          final socketFavs = StockService.resolveCachedSymbols(topFavs);
+          if (socketFavs.isNotEmpty && mounted) {
+            setState(() {
+              _favoriteStocks = StockService.mergeLatestSocketQuotes(socketFavs);
+              _loading = false;
+              _error = null;
+            });
+            return;
+          }
+        }
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         _loading = false;

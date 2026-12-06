@@ -165,23 +165,18 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
         return;
       }
 
-      List<StockModel> stocks;
+      LiveSocketService.instance.subscribeBatch(favoriteSymbols);
       final cachedResolved =
           StockService.resolveCachedSymbols(favoriteSymbols);
-      if (!showLoading && cachedResolved.length == favoriteSymbols.length) {
-        stocks = cachedResolved;
-        LiveSocketService.instance.subscribeBatch(
-          stocks.where((s) => s.canUseWebSocket).map((s) => s.symbol).toList(),
-        );
-      } else {
-        stocks = await StockService.getBySymbols(favoriteSymbols);
-      }
+      final stocks = (!showLoading && cachedResolved.length == favoriteSymbols.length)
+          ? cachedResolved
+          : await StockService.getBySymbols(favoriteSymbols);
 
       if (!mounted) return;
       setState(() {
         _favoriteStocks
           ..clear()
-          ..addAll(stocks);
+          ..addAll(StockService.mergeLatestSocketQuotes(stocks));
         _applySort();
         _loading = false;
         _error = null;

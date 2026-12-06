@@ -33,6 +33,9 @@ class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
     _selectedStock = widget.initialStock != null
         ? StockService.mergeLatestSocketQuote(widget.initialStock!)
         : null;
+    if (_selectedStock != null && _selectedStock!.canUseWebSocket) {
+      LiveSocketService.instance.subscribe(_selectedStock!.symbol);
+    }
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _initData();
   }
@@ -447,10 +450,7 @@ class _CompanyProfileScreenState extends State<CompanyProfileScreen> {
           ),
 
           // Fixed Ad Banner Card at bottom
-          const SafeArea(
-            top: false,
-            child: AdBannerCard(),
-          ),
+          const AdBannerCard(safeAreaBottom: true),
         ],
       ),
     );

@@ -229,9 +229,10 @@ class PushNotificationService {
         sound: true,
       );
 
-      await _waitForApnsTokenIfNeeded(maxAttempts: 4);
-      await _subscribeToDefaultTopics();
       _cachedToken ??= await _fetchTokenWithTimeout();
+      await _waitForApnsTokenIfNeeded(maxAttempts: 8);
+      _cachedToken ??= await _fetchTokenWithTimeout();
+      unawaited(_subscribeToDefaultTopics());
       _printToken();
       _initialized = true;
     } finally {

@@ -50,6 +50,12 @@ class _StockComparisonScreenState extends State<StockComparisonScreen> {
     _stockB = widget.initialStockB != null
         ? StockService.mergeLatestSocketQuote(widget.initialStockB!)
         : null;
+    if (_stockA != null && _stockA!.canUseWebSocket) {
+      LiveSocketService.instance.subscribe(_stockA!.symbol);
+    }
+    if (_stockB != null && _stockB!.canUseWebSocket) {
+      LiveSocketService.instance.subscribe(_stockB!.symbol);
+    }
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadAllStocks();
   }

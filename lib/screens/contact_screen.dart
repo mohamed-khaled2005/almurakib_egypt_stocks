@@ -197,12 +197,9 @@ class ContactScreen extends StatelessWidget {
 
       // Fixed Bottom Ad Banner
       if (showFixedBanner)
-        const SafeArea(
-          top: false,
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
-            child: AdBannerCard(),
-          ),
+        const AdBannerCard(
+          safeAreaBottom: true,
+          padding: EdgeInsets.fromLTRB(16, 4, 16, 12),
         ),
     ],
   ),
