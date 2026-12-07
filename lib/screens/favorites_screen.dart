@@ -6,6 +6,7 @@ import '../core/services/favorites_service.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/utils/formatters.dart';
+import '../utils/app_lifecycle_refresh.dart';
 import '../widgets/triangle_arrow.dart';
 import '../widgets/chevron_left_icon.dart';
 import '../widgets/stock_logo_widget.dart';
@@ -38,7 +39,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   final List<StockModel> _favoriteStocks = <StockModel>[];
   final List<StockModel> _suggestedStocks = <StockModel>[];
   VoidCallback? _favoritesListener;
+  VoidCallback? _manualRefreshListener;
   StreamSubscription<LivePriceUpdate>? _socketSub;
+  final GlobalKey<RefreshIndicatorState> _refreshIndicatorKey =
+      GlobalKey<RefreshIndicatorState>();
 
   bool _loading = true;
   String? _error;
@@ -47,17 +51,29 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   @override
   void initState() {
     super.initState();
+    AppLifecycleSignals.registerTabRefreshKey(4, _refreshIndicatorKey);
     _favoritesListener = () {
       _loadFavorites(showLoading: false);
     };
     FavoritesService.favoritesNotifier.addListener(_favoritesListener!);
+    _manualRefreshListener = () {
+      if (mounted) {
+        _loadFavorites(showLoading: false);
+      }
+    };
+    AppLifecycleSignals.manualRefreshTick.addListener(_manualRefreshListener!);
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _loadFavorites();
   }
 
   @override
   void dispose() {
+    AppLifecycleSignals.unregisterTabRefreshKey(4, _refreshIndicatorKey);
     _socketSub?.cancel();
+    if (_manualRefreshListener != null) {
+      AppLifecycleSignals.manualRefreshTick
+          .removeListener(_manualRefreshListener!);
+    }
     if (_favoritesListener != null) {
       FavoritesService.favoritesNotifier.removeListener(_favoritesListener!);
     }
@@ -143,7 +159,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     }
   }
 
-  Future<void> _loadFavorites({bool showLoading = true}) async {
+  Future<void> _loadFavorites({
+    bool showLoading = true,
+    bool forceRefresh = false,
+  }) async {
     if (showLoading) {
       setState(() {
         _loading = true;
@@ -168,9 +187,14 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       LiveSocketService.instance.subscribeBatch(favoriteSymbols);
       final cachedResolved =
           StockService.resolveCachedSymbols(favoriteSymbols);
-      final stocks = (!showLoading && cachedResolved.length == favoriteSymbols.length)
+      final stocks = (!forceRefresh &&
+              !showLoading &&
+              cachedResolved.length == favoriteSymbols.length)
           ? cachedResolved
-          : await StockService.getBySymbols(favoriteSymbols);
+          : await StockService.getBySymbols(
+              favoriteSymbols,
+              forceRefresh: forceRefresh,
+            );
 
       if (!mounted) return;
       setState(() {
@@ -322,35 +346,52 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
       );
     }
 
-    if (_error != null) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            const Icon(Icons.wifi_off_rounded, size: 48, color: Color(0xFF9CA3AF)),
-            const SizedBox(height: 12),
-            Text(
-              _error!,
-              style: const TextStyle(
-                fontFamily: 'Tajawal',
-                fontSize: 14,
-                color: Color(0xFF4B5563),
-              ),
-            ),
-            const SizedBox(height: 12),
-            ElevatedButton(
-              onPressed: () => _loadFavorites(showLoading: true),
-              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFC1121F)),
-              child: const Text('إعادة المحاولة', style: TextStyle(color: Colors.white)),
-            ),
-          ],
+    return RefreshIndicator(
+      key: _refreshIndicatorKey,
+      color: const Color(0xFFC1121F),
+      onRefresh: () => AppLifecycleSignals.handleTabPullToRefresh(
+        fallbackRefresh: () => _loadFavorites(
+          showLoading: false,
+          forceRefresh: true,
         ),
-      );
-    }
-
-    return _favoriteStocks.isEmpty
-        ? _buildEmptyState()
-        : _buildFilledState();
+      ),
+      child: _error != null
+          ? ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              children: [
+                const SizedBox(height: 120),
+                Center(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.wifi_off_rounded, size: 48, color: Color(0xFF9CA3AF)),
+                      const SizedBox(height: 12),
+                      Text(
+                        _error!,
+                        style: const TextStyle(
+                          fontFamily: 'Tajawal',
+                          fontSize: 14,
+                          color: Color(0xFF4B5563),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      ElevatedButton(
+                        onPressed: () => _loadFavorites(
+                          showLoading: true,
+                          forceRefresh: true,
+                        ),
+                        style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFC1121F)),
+                        child: const Text('إعادة المحاولة', style: TextStyle(color: Colors.white)),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            )
+          : _favoriteStocks.isEmpty
+              ? _buildEmptyState()
+              : _buildFilledState(),
+    );
   }
 
   // ==========================================
@@ -358,6 +399,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   // ==========================================
   Widget _buildFilledState() {
     return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       children: [
         // Top Header Row: Count on right, Sort capsule on left
@@ -455,6 +497,7 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
   // ==========================================
   Widget _buildEmptyState() {
     return ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       children: [
         // 1. Big Empty Card at top

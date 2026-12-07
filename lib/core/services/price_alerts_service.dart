@@ -6,6 +6,7 @@ import '../../screens/notifications_screen.dart';
 import '../../services/push_notification_service.dart';
 import '../utils/egx_symbol.dart';
 import 'live_socket_service.dart';
+import 'stock_service.dart';
 
 enum AlertDirection {
   above('أعلى من'),
@@ -410,6 +411,16 @@ class PriceAlertsService {
           final directionText =
               local.direction == AlertDirection.above ? 'تجاوز' : 'انخفض دون';
 
+          final rawRemotePct = remote['change_percent'];
+          double? resolvedPct;
+          if (rawRemotePct is num) {
+            resolvedPct = rawRemotePct.toDouble();
+          } else if (rawRemotePct != null) {
+            resolvedPct = double.tryParse(
+                rawRemotePct.toString().replaceAll('%', '').trim());
+          }
+          resolvedPct ??= _resolveChangePercent(local.symbol);
+
           await NotificationsScreen.appendIncomingNotification(
             AppNotificationItem(
               id: 'alert_${local.id}',
@@ -418,8 +429,11 @@ class PriceAlertsService {
               title: '🔔 تنبيه وصول السعر (${local.stockName})',
               subtitle:
                   'وصل سهم ${local.stockName} إلى $livePriceText ج.م ($directionText السعر المستهدف ${local.targetPrice.toStringAsFixed(2)} ج.م)',
-              changePercent: 0.0,
-              isGain: local.direction == AlertDirection.above,
+              changePercent: resolvedPct ?? 0.0,
+              hasChangePercent: resolvedPct != null,
+              isGain: resolvedPct != null
+                  ? resolvedPct >= 0
+                  : local.direction == AlertDirection.above,
               timestamp: triggeredAt ?? DateTime.now(),
               isRead: false,
             ),
@@ -453,23 +467,39 @@ class PriceAlertsService {
     }
   }
 
-  Future<void> markTriggeredFromRemote(
+  Future<bool> markTriggeredFromRemote(
     String clientAlertId, {
     DateTime? triggeredAt,
   }) async {
     final cleanId = clientAlertId.trim();
-    if (cleanId.isEmpty) return;
+    if (cleanId.isEmpty) return false;
 
     await _loadAlerts();
     final current = List<StockPriceAlert>.from(alertsNotifier.value);
     final idx = current.indexWhere((a) => a.id == cleanId);
-    if (idx < 0 || current[idx].isTriggered) return;
+    if (idx < 0 || current[idx].isTriggered) return false;
 
     current[idx] = current[idx].copyWith(
       isTriggered: true,
       triggeredAt: triggeredAt ?? DateTime.now(),
     );
     await _saveAlerts(current, syncRemote: false);
+    return true;
+  }
+
+  double? _resolveChangePercent(String symbol) {
+    final live = LiveSocketService.instance.getLatestPrice(symbol);
+    if (live?.changePercent != null) {
+      return live!.changePercent;
+    }
+    final cached = StockService.resolveCachedSymbols(<String>[symbol]);
+    if (cached.isNotEmpty && cached.first.changePercent != 0.0) {
+      return cached.first.changePercent;
+    }
+    if (live != null && live.previousClose != null && live.previousClose! > 0) {
+      return ((live.price - live.previousClose!) / live.previousClose!) * 100.0;
+    }
+    return cached.isNotEmpty ? cached.first.changePercent : null;
   }
 
   List<StockPriceAlert> get alerts => alertsNotifier.value;
@@ -583,18 +613,42 @@ class PriceAlertsService {
   void _onLivePriceReceived(LivePriceUpdate update) {
     final qualified = EgxSymbol.qualify(update.symbol);
     if (qualified.isEmpty) return;
-    evaluatePricesMap({qualified: update.price});
+    double? pct = update.changePercent;
+    if (pct == null &&
+        update.previousClose != null &&
+        update.previousClose! > 0) {
+      pct = ((update.price - update.previousClose!) / update.previousClose!) *
+          100.0;
+    }
+    evaluatePricesMap(
+      {qualified: update.price},
+      changePercentsBySymbol: pct != null ? {qualified: pct} : null,
+    );
   }
 
-  Future<void> evaluatePricesMap(Map<String, double> pricesBySymbol) async {
+  Future<void> evaluatePricesMap(
+    Map<String, double> pricesBySymbol, {
+    Map<String, double>? changePercentsBySymbol,
+  }) async {
     if (pricesBySymbol.isEmpty) return;
     final normalizedPrices = <String, double>{
       for (final e in pricesBySymbol.entries)
         EgxSymbol.stripExchange(e.key): e.value,
     };
+    final normalizedPercents = <String, double>{
+      if (changePercentsBySymbol != null)
+        for (final e in changePercentsBySymbol.entries)
+          EgxSymbol.stripExchange(e.key): e.value,
+    };
 
     final current = List<StockPriceAlert>.from(alertsNotifier.value);
     var modified = false;
+    final pendingNotifications = <({
+      StockPriceAlert alert,
+      String title,
+      String body,
+      double? changePercent,
+    })>[];
 
     for (var i = 0; i < current.length; i++) {
       final alert = current[i];
@@ -615,37 +669,61 @@ class PriceAlertsService {
         );
         modified = true;
 
+        final resolvedPct =
+            normalizedPercents[aNorm] ?? _resolveChangePercent(alert.symbol);
         final directionText =
             alert.direction == AlertDirection.above ? 'تجاوز' : 'انخفض دون';
         final title = '🔔 تنبيه وصول السعر (${alert.stockName})';
         final body =
-            'وصل سهم ${alert.stockName} إلى $livePrice ج.م ($directionText السعر المستهدف ${alert.targetPrice} ج.م)';
+            'وصل سهم ${alert.stockName} إلى ${livePrice.toStringAsFixed(2)} ج.م ($directionText السعر المستهدف ${alert.targetPrice.toStringAsFixed(2)} ج.م)';
 
-        await NotificationsScreen.appendIncomingNotification(
-          AppNotificationItem(
-            id: 'alert_${alert.id}',
-            symbol: alert.symbol,
-            stockName: alert.stockName,
-            title: title,
-            subtitle: body,
-            changePercent: 0.0,
-            isGain: alert.direction == AlertDirection.above,
-            timestamp: DateTime.now(),
-            isRead: false,
-          ),
-        );
-
-        await PushNotificationService.instance.showLocalAlert(
+        pendingNotifications.add((
+          alert: alert,
           title: title,
           body: body,
-          id: alert.id.hashCode,
-          payload: alert.symbol,
-        );
+          changePercent: resolvedPct,
+        ));
       }
     }
 
     if (modified) {
+      // Save locally and push isTriggered=true to Manager first so server cron
+      // does not fire a duplicate FCM push while we display locally.
       await _saveAlerts(current);
+    }
+
+    for (final entry in pendingNotifications) {
+      final pct = entry.changePercent;
+      await NotificationsScreen.appendIncomingNotification(
+        AppNotificationItem(
+          id: 'alert_${entry.alert.id}',
+          symbol: entry.alert.symbol,
+          stockName: entry.alert.stockName,
+          title: entry.title,
+          subtitle: entry.body,
+          changePercent: pct ?? 0.0,
+          hasChangePercent: pct != null,
+          isGain: pct != null
+              ? pct >= 0
+              : entry.alert.direction == AlertDirection.above,
+          timestamp: DateTime.now(),
+          isRead: false,
+        ),
+      );
+
+      await PushNotificationService.instance.showLocalAlert(
+        title: entry.title,
+        body: entry.body,
+        id: entry.alert.id.hashCode,
+        tag: 'price_alert_${entry.alert.id}',
+        dedupKey: 'alert_${entry.alert.id}',
+        payload: jsonEncode(<String, dynamic>{
+          'id': 'alert_${entry.alert.id}',
+          'alert_id': entry.alert.id,
+          'symbol': entry.alert.symbol,
+          'kind': 'price_alert',
+        }),
+      );
     }
   }
 }

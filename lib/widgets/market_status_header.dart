@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../core/models/market_status_model.dart';
 import '../core/services/stock_service.dart';
+import '../utils/app_lifecycle_refresh.dart';
 
 class MarketStatusHeader extends StatefulWidget {
   final VoidCallback? onRefresh;
@@ -18,15 +19,45 @@ class MarketStatusHeader extends StatefulWidget {
   State<MarketStatusHeader> createState() => _MarketStatusHeaderState();
 }
 
-class _MarketStatusHeaderState extends State<MarketStatusHeader> {
+class _MarketStatusHeaderState extends State<MarketStatusHeader>
+    with SingleTickerProviderStateMixin {
   late MarketStatusModel _status;
   Timer? _countdownTimer;
   DateTime _lastUpdateTime = DateTime.now();
+  late final AnimationController _spinController;
+  VoidCallback? _manualRefreshListener;
+  VoidCallback? _refreshingListener;
 
   @override
   void initState() {
     super.initState();
     _status = MarketStatusModel.calculateCurrentStatus();
+    _spinController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    );
+    _manualRefreshListener = () {
+      if (!mounted) return;
+      setState(() {
+        _lastUpdateTime = DateTime.now();
+      });
+      _loadStatus();
+    };
+    AppLifecycleSignals.manualRefreshTick.addListener(_manualRefreshListener!);
+
+    _refreshingListener = () {
+      if (!mounted) return;
+      if (AppLifecycleSignals.isRefreshingNotifier.value) {
+        if (!_spinController.isAnimating) {
+          _spinController.repeat();
+        }
+      } else {
+        _spinController.stop();
+        _spinController.reset();
+      }
+    };
+    AppLifecycleSignals.isRefreshingNotifier.addListener(_refreshingListener!);
+
     _loadStatus();
     _countdownTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted) {
@@ -39,6 +70,15 @@ class _MarketStatusHeaderState extends State<MarketStatusHeader> {
 
   @override
   void dispose() {
+    if (_manualRefreshListener != null) {
+      AppLifecycleSignals.manualRefreshTick
+          .removeListener(_manualRefreshListener!);
+    }
+    if (_refreshingListener != null) {
+      AppLifecycleSignals.isRefreshingNotifier
+          .removeListener(_refreshingListener!);
+    }
+    _spinController.dispose();
     _countdownTimer?.cancel();
     _countdownTimer = null;
     super.dispose();
@@ -160,12 +200,15 @@ class _MarketStatusHeaderState extends State<MarketStatusHeader> {
                 widget.onRefresh?.call();
               },
               borderRadius: BorderRadius.circular(20),
-              child: const Padding(
-                padding: EdgeInsets.all(4),
-                child: Icon(
-                  Icons.refresh_rounded,
-                  size: 20,
-                  color: Color(0xFFC1121F),
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: RotationTransition(
+                  turns: _spinController,
+                  child: const Icon(
+                    Icons.refresh_rounded,
+                    size: 20,
+                    color: Color(0xFFC1121F),
+                  ),
                 ),
               ),
             ),
@@ -278,11 +321,14 @@ class _MarketStatusHeaderState extends State<MarketStatusHeader> {
                   ),
                 ],
               ),
-              child: const Center(
-                child: Icon(
-                  Icons.refresh_rounded,
-                  size: 20,
-                  color: Color(0xFFC1121F),
+              child: Center(
+                child: RotationTransition(
+                  turns: _spinController,
+                  child: const Icon(
+                    Icons.refresh_rounded,
+                    size: 20,
+                    color: Color(0xFFC1121F),
+                  ),
                 ),
               ),
             ),

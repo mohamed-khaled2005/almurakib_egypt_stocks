@@ -7,6 +7,7 @@ import '../core/services/favorites_service.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/utils/constants.dart';
+import '../utils/app_lifecycle_refresh.dart';
 import '../widgets/stock_list_item.dart';
 import 'stock_detail_screen.dart';
 
@@ -30,14 +31,27 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
 
   StreamSubscription<LivePriceUpdate>? _socketSub;
   VoidCallback? _favListener;
+  VoidCallback? _manualRefreshListener;
+  final GlobalKey<RefreshIndicatorState> _gainersRefreshKey =
+      GlobalKey<RefreshIndicatorState>();
+  final GlobalKey<RefreshIndicatorState> _losersRefreshKey =
+      GlobalKey<RefreshIndicatorState>();
 
   static const int _perPage = 500;
   static const int _limit = 20;
+
+  void _syncActiveRefreshKey() {
+    final activeKey =
+        _tabController.index == 0 ? _gainersRefreshKey : _losersRefreshKey;
+    AppLifecycleSignals.registerTabRefreshKey(1, activeKey);
+  }
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _tabController.addListener(_syncActiveRefreshKey);
+    _syncActiveRefreshKey();
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _favListener = () {
       if (!mounted) return;
@@ -46,6 +60,12 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
       });
     };
     FavoritesService.favoritesNotifier.addListener(_favListener!);
+    _manualRefreshListener = () {
+      if (mounted) {
+        _loadData(showLoading: false);
+      }
+    };
+    AppLifecycleSignals.manualRefreshTick.addListener(_manualRefreshListener!);
     _loadData();
   }
 
@@ -69,15 +89,26 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
     });
   }
 
-  Future<void> _loadData() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _loadData({
+    bool showLoading = true,
+    bool forceRefresh = false,
+  }) async {
+    if (showLoading) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    } else if (_error != null) {
+      setState(() => _error = null);
+    }
 
     try {
       final results = await Future.wait([
-        StockService.getStocksList(perPage: _perPage, page: 1),
+        StockService.getStocksList(
+          perPage: _perPage,
+          page: 1,
+          forceRefresh: forceRefresh,
+        ),
         FavoritesService.getFavorites(),
       ]);
 
@@ -169,18 +200,32 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
                           physics: const BouncingScrollPhysics(),
                           children: [
                             _StockListTab(
+                              refreshKey: _gainersRefreshKey,
                               stocks: _gainers,
                               isGainers: true,
                               favoriteSymbols: _favoriteSymbols,
-                              onRefresh: _loadData,
+                              onRefresh: () =>
+                                  AppLifecycleSignals.handleTabPullToRefresh(
+                                fallbackRefresh: () => _loadData(
+                                  showLoading: false,
+                                  forceRefresh: true,
+                                ),
+                              ),
                               onToggleFavorite: _toggleFavorite,
                               onTapStock: _openStockDetail,
                             ),
                             _StockListTab(
+                              refreshKey: _losersRefreshKey,
                               stocks: _losers,
                               isGainers: false,
                               favoriteSymbols: _favoriteSymbols,
-                              onRefresh: _loadData,
+                              onRefresh: () =>
+                                  AppLifecycleSignals.handleTabPullToRefresh(
+                                fallbackRefresh: () => _loadData(
+                                  showLoading: false,
+                                  forceRefresh: true,
+                                ),
+                              ),
                               onToggleFavorite: _toggleFavorite,
                               onTapStock: _openStockDetail,
                             ),
@@ -361,7 +406,14 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
 
   @override
   void dispose() {
+    AppLifecycleSignals.unregisterTabRefreshKey(1, _gainersRefreshKey);
+    AppLifecycleSignals.unregisterTabRefreshKey(1, _losersRefreshKey);
+    _tabController.removeListener(_syncActiveRefreshKey);
     _socketSub?.cancel();
+    if (_manualRefreshListener != null) {
+      AppLifecycleSignals.manualRefreshTick
+          .removeListener(_manualRefreshListener!);
+    }
     if (_favListener != null) {
       FavoritesService.favoritesNotifier.removeListener(_favListener!);
     }
@@ -371,6 +423,7 @@ class _MarketTodayScreenState extends State<MarketTodayScreen>
 }
 
 class _StockListTab extends StatefulWidget {
+  final GlobalKey<RefreshIndicatorState> refreshKey;
   final List<StockModel> stocks;
   final bool isGainers;
   final Set<String> favoriteSymbols;
@@ -379,6 +432,7 @@ class _StockListTab extends StatefulWidget {
   final Function(StockModel) onTapStock;
 
   const _StockListTab({
+    required this.refreshKey,
     required this.stocks,
     required this.isGainers,
     required this.favoriteSymbols,
@@ -400,65 +454,77 @@ class _StockListTabState extends State<_StockListTab>
   Widget build(BuildContext context) {
     super.build(context);
 
-    if (widget.stocks.isEmpty) return _buildEmptyState();
-
     return RefreshIndicator(
+      key: widget.refreshKey,
       onRefresh: widget.onRefresh,
       color: AppColors.primaryBlue,
       backgroundColor: Colors.white,
-      child: ListView.builder(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-        physics:
-            const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
-        itemCount: widget.stocks.length,
-        itemBuilder: (context, index) {
-          final stock = widget.stocks[index];
-          final isFav =
-              widget.favoriteSymbols.any((fav) => stock.matchesSymbol(fav));
+      child: widget.stocks.isEmpty
+          ? _buildEmptyState()
+          : ListView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+              physics: const AlwaysScrollableScrollPhysics(
+                parent: BouncingScrollPhysics(),
+              ),
+              itemCount: widget.stocks.length,
+              itemBuilder: (context, index) {
+                final stock = widget.stocks[index];
+                final isFav =
+                    widget.favoriteSymbols.any((fav) => stock.matchesSymbol(fav));
 
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 12),
-            child: StockListItem(
-              stock: stock,
-              showFavoriteButton: true,
-              isFavorite: isFav,
-              onFavoriteTap: () => widget.onToggleFavorite(stock),
-              onTap: () => widget.onTapStock(stock),
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: StockListItem(
+                    stock: stock,
+                    showFavoriteButton: true,
+                    isFavorite: isFav,
+                    onFavoriteTap: () => widget.onToggleFavorite(stock),
+                    onTap: () => widget.onTapStock(stock),
+                  ),
+                );
+              },
             ),
-          );
-        },
-      ),
     );
   }
 
   Widget _buildEmptyState() {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(
-            widget.isGainers
-                ? Icons.trending_up_rounded
-                : Icons.trending_down_rounded,
-            size: 80,
-            color: AppColors.border,
-          ),
-          const SizedBox(height: 16),
-          Text(
-            widget.isGainers ? 'لا توجد ارتفاعات مسجلة' : 'لا توجد انخفاضات مسجلة',
-            style: AppTextStyles.headingSmall.copyWith(
-              color: AppColors.textSecondary,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'قد يكون السوق مغلقاً أو لم تتغير الأسعار بعد',
-            style: AppTextStyles.bodySmall.copyWith(
-              color: AppColors.textSecondary.withOpacity(0.7),
-            ),
-          ),
-        ],
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(
+        parent: BouncingScrollPhysics(),
       ),
+      children: [
+        const SizedBox(height: 80),
+        Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                widget.isGainers
+                    ? Icons.trending_up_rounded
+                    : Icons.trending_down_rounded,
+                size: 80,
+                color: AppColors.border,
+              ),
+              const SizedBox(height: 16),
+              Text(
+                widget.isGainers
+                    ? 'لا توجد ارتفاعات مسجلة'
+                    : 'لا توجد انخفاضات مسجلة',
+                style: AppTextStyles.headingSmall.copyWith(
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'قد يكون السوق مغلقاً أو لم تتغير الأسعار بعد',
+                style: AppTextStyles.bodySmall.copyWith(
+                  color: AppColors.textSecondary.withValues(alpha: 0.7),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

@@ -97,6 +97,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
 
   List<_Candle> _yearCandles = [];
   List<_Candle> _visibleCandles = [];
+  List<_Candle> _sparkline24hCandles = [];
   List<FlSpot> _spots = [];
 
   _Candle? _lastCandle;
@@ -126,6 +127,10 @@ class _StockDetailScreenState extends State<StockDetailScreen>
   static final Map<String, List<_Candle>> _yearCache = {};
   static final Map<String, DateTime> _yearCacheAt = {};
   static const Duration _cacheTtl = Duration(hours: 6);
+
+  static final Map<String, List<_Candle>> _intraday24hCache = {};
+  static final Map<String, DateTime> _intraday24hCacheAt = {};
+  static const Duration _intradayCacheTtl = Duration(minutes: 10);
 
   int _calculateTabsCount() {
     return _getAvailableTabs(_safeStock, Colors.transparent).length;
@@ -253,6 +258,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     _subscribeLiveSocket();
     _loadStockFresh();
     _loadYearHistoryOnce();
+    _loadIntraday24hSparklineOnce();
   }
 
   Future<void> _loadPivotPoints({bool forceRefresh = false}) async {
@@ -496,6 +502,66 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     if (mounted) setState(() => _loadingChart = false);
   }
 
+  List<_Candle> _filterLast24HoursCandles(List<_Candle> candles) {
+    if (candles.length < 2) return candles;
+    final cutoff = candles.last.time.subtract(const Duration(hours: 24));
+    final recent = candles.where((c) => !c.time.isBefore(cutoff)).toList();
+    if (recent.length >= 2) {
+      return recent;
+    }
+    return candles.length > 24 ? candles.sublist(candles.length - 24) : candles;
+  }
+
+  Future<void> _loadIntraday24hSparklineOnce({bool forceRefresh = false}) async {
+    final sym = widget.stock.symbol;
+    if (!forceRefresh) {
+      final cached = _intraday24hCache[sym];
+      final at = _intraday24hCacheAt[sym];
+      if (cached != null &&
+          at != null &&
+          DateTime.now().difference(at) < _intradayCacheTtl &&
+          cached.length >= 2) {
+        if (mounted) {
+          setState(() => _sparkline24hCandles = cached);
+        }
+        return;
+      }
+    }
+
+    try {
+      var resp = await StockService.getHistory(
+        symbol: sym,
+        period: '15m',
+        length: 36,
+        isIndex: _safeStock.isIndex,
+        forceRefresh: forceRefresh,
+      );
+      var candles = _extractCandles(resp);
+
+      if (candles.length < 2) {
+        resp = await StockService.getHistory(
+          symbol: sym,
+          period: '1h',
+          length: 24,
+          isIndex: _safeStock.isIndex,
+          forceRefresh: forceRefresh,
+        );
+        candles = _extractCandles(resp);
+      }
+
+      if (candles.length >= 2) {
+        final sliced = _filterLast24HoursCandles(candles);
+        _intraday24hCache[sym] = sliced;
+        _intraday24hCacheAt[sym] = DateTime.now();
+        if (mounted) {
+          setState(() => _sparkline24hCandles = sliced);
+        }
+      }
+    } catch (_) {
+      // Keep intraday open->price fallback without throwing or retrying endlessly.
+    }
+  }
+
   void _fallbackDummyChart() {
     final now = DateTime.now();
     final p = _safeStock.price > 0 ? _safeStock.price : 21.21;
@@ -649,6 +715,7 @@ class _StockDetailScreenState extends State<StockDetailScreen>
               onRefresh: () {
                 _loadStockFresh(forceRefresh: true);
                 _loadYearHistoryOnce(forceRefresh: true);
+                _loadIntraday24hSparklineOnce(forceRefresh: true);
                 if (_indicatorsLoaded) _loadIndicators(forceRefresh: true);
                 if (_pivotsLoaded) _loadPivotPoints(forceRefresh: true);
                 if (!stock.isIndex) {
@@ -918,24 +985,29 @@ class _StockDetailScreenState extends State<StockDetailScreen>
     );
   }
 
-  /// Top mini sparkline derives from recent tail points of the single history response
-  /// to eliminate redundant second history requests.
+  /// Top mini sparkline strictly reflects the last 24 hours of intraday action
+  /// (15m / 1h candles within a 24h window from the latest traded candle).
   List<double> _getSparklineData(StockModel stock) {
-    if (_yearCandles.length >= 2) {
-      final tail = _yearCandles.length > 24
-          ? _yearCandles.sublist(_yearCandles.length - 24)
-          : _yearCandles;
-      return tail.map((c) => c.close).toList();
+    if (_sparkline24hCandles.length >= 2) {
+      final points = _sparkline24hCandles.map((c) => c.close).toList();
+      if (stock.price > 0 && points.isNotEmpty) {
+        points[points.length - 1] = stock.price;
+      }
+      return points;
     }
     final isGain = stock.isGain;
     final p = stock.price;
-    final o = (stock.open != null && stock.open! > 0) ? stock.open! : p;
-    final h = (stock.high != null && stock.high! > 0) ? stock.high! : (isGain ? p * 1.01 : o * 1.01);
-    final l = (stock.low != null && stock.low! > 0) ? stock.low! : (isGain ? o * 0.99 : p * 0.99);
+    final o = (stock.open != null && stock.open! > 0)
+        ? stock.open!
+        : (stock.previousClose != null && stock.previousClose! > 0
+            ? stock.previousClose!
+            : p);
+    final h = (stock.high != null && stock.high! > 0) ? stock.high! : (isGain ? p * 1.005 : o * 1.005);
+    final l = (stock.low != null && stock.low! > 0) ? stock.low! : (isGain ? o * 0.995 : p * 0.995);
     if (isGain) {
-      return [o, (o * 0.995), (o + l) / 2, (o + p) / 2, h, (h + p) / 2, p];
+      return [o, (o + l) / 2, l, (o + p) / 2, h, (h + p) / 2, p];
     } else {
-      return [o, (o * 1.005), (o + h) / 2, (o + p) / 2, (l + p) / 2, p];
+      return [o, (o + h) / 2, h, (o + p) / 2, l, (l + p) / 2, p];
     }
   }
 

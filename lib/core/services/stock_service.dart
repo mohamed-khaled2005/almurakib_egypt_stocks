@@ -55,7 +55,7 @@ class StockService {
   static const Duration _stocksCacheTtl = Duration(seconds: 45);
   static const Duration _indicesCacheTtl = Duration(seconds: 30);
   static const Duration _detailCacheTtl = Duration(seconds: 30);
-  static const Duration _forceRefreshMinGap = Duration(seconds: 5);
+  static const Duration _forceRefreshMinGap = Duration(seconds: 2);
 
   static bool get hasFreshStocksCache =>
       _stocksCache != null &&
@@ -243,6 +243,15 @@ class StockService {
   static void clearIndicesCache() {
     _marketIndicesCache = null;
     _lastIndicesCacheFetch = null;
+  }
+
+  /// Marks in-memory caches stale so an explicit user refresh always fetches
+  /// fresh data immediately without discarding existing fallback data if offline.
+  static void expireFreshnessWindows() {
+    _lastIndicesCacheFetch = null;
+    _lastStocksCacheFetch = null;
+    _lastFundsCacheFetch = null;
+    _lastMarketStatusFetch = null;
   }
 
   static Future<List<MarketIndexModel>> getMarketIndices({

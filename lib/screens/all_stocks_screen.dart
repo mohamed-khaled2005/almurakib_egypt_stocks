@@ -5,6 +5,7 @@ import '../core/models/stock_model.dart';
 import '../core/services/stock_service.dart';
 import '../core/services/favorites_service.dart';
 import '../core/services/live_socket_service.dart';
+import '../utils/app_lifecycle_refresh.dart';
 import '../widgets/stock_list_item.dart';
 import 'stock_detail_screen.dart';
 
@@ -57,10 +58,14 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
   final Map<String, String> _searchIndexCache = {};
   StreamSubscription<LiveQuoteUpdate>? _socketSub;
   VoidCallback? _favListener;
+  VoidCallback? _manualRefreshListener;
+  final GlobalKey<RefreshIndicatorState> _refreshIndicatorKey =
+      GlobalKey<RefreshIndicatorState>();
 
   @override
   void initState() {
     super.initState();
+    AppLifecycleSignals.registerTabRefreshKey(3, _refreshIndicatorKey);
     _searchController.addListener(_onSearchChanged);
     _scrollController.addListener(_onScroll);
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
@@ -71,12 +76,26 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
       });
     };
     FavoritesService.favoritesNotifier.addListener(_favListener!);
+    _manualRefreshListener = () {
+      if (mounted) {
+        _loadInitial(
+          showLoading: false,
+          forceRefresh: _selectedCategory != AssetCategory.stocks,
+        );
+      }
+    };
+    AppLifecycleSignals.manualRefreshTick.addListener(_manualRefreshListener!);
     _loadInitial();
   }
 
   @override
   void dispose() {
+    AppLifecycleSignals.unregisterTabRefreshKey(3, _refreshIndicatorKey);
     _socketSub?.cancel();
+    if (_manualRefreshListener != null) {
+      AppLifecycleSignals.manualRefreshTick
+          .removeListener(_manualRefreshListener!);
+    }
     if (_favListener != null) {
       FavoritesService.favoritesNotifier.removeListener(_favListener!);
     }
@@ -123,22 +142,38 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
     _loadInitial();
   }
 
-  Future<void> _loadInitial() async {
-    setState(() {
-      _loading = true;
-      _error = null;
+  Future<void> _loadInitial({
+    bool showLoading = true,
+    bool forceRefresh = false,
+  }) async {
+    if (showLoading) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _page = 1;
+        _hasMore = true;
+      });
+    } else {
       _page = 1;
       _hasMore = true;
-    });
+      _error = null;
+    }
 
     try {
       Future<List<StockModel>> dataFuture;
       switch (_selectedCategory) {
         case AssetCategory.stocks:
-          dataFuture = StockService.getStocksList(perPage: _perPage, page: 1);
+          dataFuture = StockService.getStocksList(
+            perPage: _perPage,
+            page: 1,
+            forceRefresh: forceRefresh,
+          );
           break;
         case AssetCategory.funds:
-          dataFuture = StockService.getAssetsByCategory('funds');
+          dataFuture = StockService.getAssetsByCategory(
+            'funds',
+            forceRefresh: forceRefresh,
+          );
           break;
       }
 
@@ -565,116 +600,139 @@ class _AllStocksScreenState extends State<AllStocksScreen> {
 
         // List View Section
         Expanded(
-          child: _loading
-              ? const Center(
-                  child: CircularProgressIndicator(color: Color(0xFFC1121F)),
-                )
-              : _error != null
-                  ? Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
+          child: RefreshIndicator(
+            key: _refreshIndicatorKey,
+            color: const Color(0xFFC1121F),
+            onRefresh: () => AppLifecycleSignals.handleTabPullToRefresh(
+              fallbackRefresh: () => _loadInitial(
+                showLoading: false,
+                forceRefresh: true,
+              ),
+            ),
+            child: _loading
+                ? const Center(
+                    child: CircularProgressIndicator(color: Color(0xFFC1121F)),
+                  )
+                : _error != null
+                    ? ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
                         children: [
-                          const Icon(Icons.wifi_off_rounded, size: 48, color: Color(0xFF9CA3AF)),
-                          const SizedBox(height: 12),
-                          Text(
-                            _error!,
-                            style: const TextStyle(fontFamily: 'Tajawal', color: Color(0xFF4B5563)),
-                          ),
-                          const SizedBox(height: 12),
-                          ElevatedButton(
-                            onPressed: _loadInitial,
-                            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFC1121F)),
-                            child: const Text('إعادة المحاولة', style: TextStyle(color: Colors.white)),
-                          ),
-                        ],
-                      ),
-                    )
-                  : _filteredStocks.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 24),
-                            child: Text(
-                              _searchController.text.trim().isNotEmpty
-                                  ? 'لا توجد نتائج مطابقة للبحث أو الفلتر'
-                                  : (_selectedCategory == AssetCategory.funds
-                                      ? 'لا توجد صناديق استثمار مدرجة متاحة حالياً في البورصة المصرية'
-                                      : 'لا توجد نتائج مطابقة للبحث أو الفلتر'),
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                fontFamily: 'Tajawal',
-                                fontSize: 14,
-                                color: Color(0xFF6B7280),
-                              ),
+                          const SizedBox(height: 120),
+                          Center(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(Icons.wifi_off_rounded, size: 48, color: Color(0xFF9CA3AF)),
+                                const SizedBox(height: 12),
+                                Text(
+                                  _error!,
+                                  style: const TextStyle(fontFamily: 'Tajawal', color: Color(0xFF4B5563)),
+                                ),
+                                const SizedBox(height: 12),
+                                ElevatedButton(
+                                  onPressed: () => _loadInitial(forceRefresh: true),
+                                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFC1121F)),
+                                  child: const Text('إعادة المحاولة', style: TextStyle(color: Colors.white)),
+                                ),
+                              ],
                             ),
                           ),
-                        )
-                      : ListView.builder(
-                          controller: _scrollController,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-                          itemCount: _filteredStocks.length + (_hasMore ? 1 : 0),
-                          itemBuilder: (context, index) {
-                            if (index == _filteredStocks.length) {
-                              return const Padding(
-                                padding: EdgeInsets.all(16.0),
-                                child: Center(
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Color(0xFFC1121F),
+                        ],
+                      )
+                    : _filteredStocks.isEmpty
+                        ? ListView(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            children: [
+                              const SizedBox(height: 120),
+                              Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                                  child: Text(
+                                    _searchController.text.trim().isNotEmpty
+                                        ? 'لا توجد نتائج مطابقة للبحث أو الفلتر'
+                                        : (_selectedCategory == AssetCategory.funds
+                                            ? 'لا توجد صناديق استثمار مدرجة متاحة حالياً في البورصة المصرية'
+                                            : 'لا توجد نتائج مطابقة للبحث أو الفلتر'),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontFamily: 'Tajawal',
+                                      fontSize: 14,
+                                      color: Color(0xFF6B7280),
+                                    ),
                                   ),
                                 ),
-                              );
-                            }
-
-                            final stock = _filteredStocks[index];
-                            final isFav = _favoriteSymbols
-                                .any((fav) => stock.matchesSymbol(fav));
-
-                            return StockListItem(
-                              stock: stock,
-                              isFavorite: isFav,
-                              customBadgeText: _selectedCategory == AssetCategory.funds
-                                  ? (stock.isReit ? 'ريت' : 'صندوق استثمار')
-                                  : null,
-                              customBadgeIcon: _selectedCategory == AssetCategory.funds
-                                  ? (stock.isReit ? Icons.apartment_rounded : Icons.account_balance_rounded)
-                                  : null,
-                              customBadgeColor: _selectedCategory == AssetCategory.funds
-                                  ? const Color(0xFF0284C7)
-                                  : null,
-                              customBadgeBgColor: _selectedCategory == AssetCategory.funds
-                                  ? const Color(0xFFE0F2FE)
-                                  : null,
-                              onFavoriteTap: () async {
-                                await FavoritesService.toggleFavorite(stock.symbol);
-                                final favs = await FavoritesService.getFavorites();
-                                if (mounted) {
-                                  setState(() {
-                                    _favoriteSymbols = favs.toSet();
-                                  });
-                                }
-                              },
-                              onTap: () {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => StockDetailScreen(stock: stock),
+                              ),
+                            ],
+                          )
+                        : ListView.builder(
+                            controller: _scrollController,
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                            itemCount: _filteredStocks.length + (_hasMore ? 1 : 0),
+                            itemBuilder: (context, index) {
+                              if (index == _filteredStocks.length) {
+                                return const Padding(
+                                  padding: EdgeInsets.all(16.0),
+                                  child: Center(
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Color(0xFFC1121F),
+                                    ),
                                   ),
-                                ).then((_) {
-                                  if (!mounted) return;
-                                  final synced = StockService.mergeLatestSocketQuotes(
-                                    _allStocks,
-                                  );
-                                  _allStocks
-                                    ..clear()
-                                    ..addAll(synced);
-                                  _favoriteSymbols =
-                                      FavoritesService.favoritesNotifier.value;
-                                  _applyFilters();
-                                });
-                              },
-                            );
-                          },
-                        ),
+                                );
+                              }
+
+                              final stock = _filteredStocks[index];
+                              final isFav = _favoriteSymbols
+                                  .any((fav) => stock.matchesSymbol(fav));
+
+                              return StockListItem(
+                                stock: stock,
+                                isFavorite: isFav,
+                                customBadgeText: _selectedCategory == AssetCategory.funds
+                                    ? (stock.isReit ? 'ريت' : 'صندوق استثمار')
+                                    : null,
+                                customBadgeIcon: _selectedCategory == AssetCategory.funds
+                                    ? (stock.isReit ? Icons.apartment_rounded : Icons.account_balance_rounded)
+                                    : null,
+                                customBadgeColor: _selectedCategory == AssetCategory.funds
+                                    ? const Color(0xFF0284C7)
+                                    : null,
+                                customBadgeBgColor: _selectedCategory == AssetCategory.funds
+                                    ? const Color(0xFFE0F2FE)
+                                    : null,
+                                onFavoriteTap: () async {
+                                  await FavoritesService.toggleFavorite(stock.symbol);
+                                  final favs = await FavoritesService.getFavorites();
+                                  if (mounted) {
+                                    setState(() {
+                                      _favoriteSymbols = favs.toSet();
+                                    });
+                                  }
+                                },
+                                onTap: () {
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => StockDetailScreen(stock: stock),
+                                    ),
+                                  ).then((_) {
+                                    if (!mounted) return;
+                                    final synced = StockService.mergeLatestSocketQuotes(
+                                      _allStocks,
+                                    );
+                                    _allStocks
+                                      ..clear()
+                                      ..addAll(synced);
+                                    _favoriteSymbols =
+                                        FavoritesService.favoritesNotifier.value;
+                                    _applyFilters();
+                                  });
+                                },
+                              );
+                            },
+                          ),
+          ),
         ),
       ],
     );

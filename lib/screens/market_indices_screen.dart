@@ -10,6 +10,7 @@ import '../core/services/translation_service.dart';
 import '../core/utils/constants.dart';
 import '../core/utils/formatters.dart';
 import '../providers/app_manager_provider.dart';
+import '../utils/app_lifecycle_refresh.dart';
 import '../widgets/ad_banner_card.dart';
 import '../widgets/chevron_left_icon.dart';
 import '../widgets/stock_logo_widget.dart';
@@ -77,20 +78,35 @@ class _MarketIndicesScreenState extends State<MarketIndicesScreen> {
   _IndexFilterType _filterType = _IndexFilterType.all;
   _IndexSortType _sortType = _IndexSortType.nameAsc;
   StreamSubscription<LivePriceUpdate>? _socketSub;
+  VoidCallback? _manualRefreshListener;
+  final GlobalKey<RefreshIndicatorState> _refreshIndicatorKey =
+      GlobalKey<RefreshIndicatorState>();
 
   @override
   void initState() {
     super.initState();
+    AppLifecycleSignals.registerTabRefreshKey(2, _refreshIndicatorKey);
     _searchController.addListener(() {
       if (mounted) setState(() {});
     });
+    _manualRefreshListener = () {
+      if (mounted) {
+        _load(forceRefresh: false, showLoading: false);
+      }
+    };
+    AppLifecycleSignals.manualRefreshTick.addListener(_manualRefreshListener!);
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
     _load();
   }
 
   @override
   void dispose() {
+    AppLifecycleSignals.unregisterTabRefreshKey(2, _refreshIndicatorKey);
     _socketSub?.cancel();
+    if (_manualRefreshListener != null) {
+      AppLifecycleSignals.manualRefreshTick
+          .removeListener(_manualRefreshListener!);
+    }
     _searchController.dispose();
     super.dispose();
   }
@@ -105,8 +121,10 @@ class _MarketIndicesScreenState extends State<MarketIndicesScreen> {
     }
   }
 
-  Future<void> _load({bool forceRefresh = false}) async {
-    setState(() => _loading = true);
+  Future<void> _load({bool forceRefresh = false, bool showLoading = true}) async {
+    if (showLoading) {
+      setState(() => _loading = true);
+    }
     try {
       if (forceRefresh) {
         await TranslationService.getTranslations(forceRefresh: true);
@@ -465,7 +483,10 @@ class _MarketIndicesScreenState extends State<MarketIndicesScreen> {
         // List Section
         Expanded(
           child: RefreshIndicator(
-            onRefresh: () => _load(forceRefresh: true),
+            key: _refreshIndicatorKey,
+            onRefresh: () => AppLifecycleSignals.handleTabPullToRefresh(
+              fallbackRefresh: () => _load(forceRefresh: true),
+            ),
             color: const Color(0xFFC1121F),
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),

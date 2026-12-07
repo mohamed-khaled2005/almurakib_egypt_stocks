@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../core/services/price_alerts_service.dart';
 import '../screens/notifications_screen.dart';
@@ -28,8 +31,16 @@ class ParsedPushPayload {
   final String symbol;
   final String stockName;
   final double changePercent;
+  final bool hasChangePercent;
   final bool isGain;
   final int? displayTimeoutSeconds;
+  final String? targetType;
+  final String? targetUrl;
+  final String? targetScreen;
+  final String? targetSymbol;
+  final String? kind;
+  final String? notificationId;
+  final String? androidTag;
 
   const ParsedPushPayload({
     required this.id,
@@ -39,8 +50,16 @@ class ParsedPushPayload {
     required this.symbol,
     required this.stockName,
     required this.changePercent,
+    this.hasChangePercent = false,
     required this.isGain,
     this.displayTimeoutSeconds,
+    this.targetType,
+    this.targetUrl,
+    this.targetScreen,
+    this.targetSymbol,
+    this.kind,
+    this.notificationId,
+    this.androidTag,
   });
 }
 
@@ -72,9 +91,81 @@ class PushNotificationService {
   bool _topicsSubscribed = false;
   String? _cachedToken;
   Future<void>? _initializationFuture;
+  Map<String, dynamic>? _pendingOpenedPayload;
+  final Map<String, DateTime> _recentlyDisplayed = <String, DateTime>{};
 
   Stream<Map<String, dynamic>> get onNotificationOpened =>
       _openedController.stream;
+
+  Map<String, dynamic>? consumePendingOpenedPayload() {
+    final pending = _pendingOpenedPayload;
+    _pendingOpenedPayload = null;
+    return pending;
+  }
+
+  void emitOpenedPayload(Map<String, dynamic> data) {
+    final copy = Map<String, dynamic>.from(data);
+    if (!_openedController.hasListener) {
+      _pendingOpenedPayload = copy;
+    } else {
+      _openedController.add(copy);
+    }
+  }
+
+  bool markAndShouldShowLocal(
+    String? dedupKey, {
+    Duration window = const Duration(minutes: 3),
+  }) {
+    final key = (dedupKey ?? '').trim();
+    if (key.isEmpty) return true;
+
+    final now = DateTime.now();
+    _recentlyDisplayed.removeWhere(
+      (_, shownAt) => now.difference(shownAt) >= window,
+    );
+
+    final prev = _recentlyDisplayed[key];
+    if (prev != null && now.difference(prev) < window) {
+      return false;
+    }
+
+    _recentlyDisplayed[key] = now;
+    return true;
+  }
+
+  @visibleForTesting
+  void resetDedupForTest() {
+    _recentlyDisplayed.clear();
+    _pendingOpenedPayload = null;
+  }
+
+  static Future<bool> launchTargetUrl(String rawUrl) async {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+      return false;
+    }
+    try {
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> openTargetFromPayload(
+    Map<String, dynamic> data, {
+    BuildContext? context,
+  }) async {
+    final url =
+        (data['target_url'] ?? data['url'] ?? data['link'] ?? '').toString().trim();
+    if (url.isNotEmpty) {
+      return launchTargetUrl(url);
+    }
+
+    emitOpenedPayload(data);
+    return true;
+  }
 
   static void registerBackgroundHandler() {
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
@@ -99,20 +190,49 @@ class PushNotificationService {
         .trim();
     final body =
         (message.notification?.body ?? data['body'] ?? '').toString().trim();
-    final symbol =
-        (data['symbol'] ?? data['ticker'] ?? 'EGX:EGX30').toString().trim();
+    final kindRaw = (data['kind'] ?? '').toString().trim();
+    final targetSymRaw = (data['target_symbol'] ?? '').toString().trim();
+    final rawSymbol =
+        (targetSymRaw.isNotEmpty ? targetSymRaw : (data['symbol'] ?? data['ticker'] ?? ''))
+            .toString()
+            .trim();
+    final symbol = rawSymbol.isNotEmpty
+        ? rawSymbol
+        : (kindRaw == 'egypt_index_price_alert' ? 'EGX:EGX30' : '');
     final stockName =
         (data['stock_name'] ?? data['name'] ?? symbol).toString().trim();
-    final changePercent =
-        double.tryParse((data['change_percent'] ?? '0').toString()) ?? 0.0;
+
+    final rawPctStr =
+        (data['change_percent'] ?? '').toString().replaceAll('%', '').trim();
+    final parsedPct = rawPctStr.isEmpty ? null : double.tryParse(rawPctStr);
+    final hasChangePercent = parsedPct != null;
+    final changePercent = parsedPct ?? 0.0;
+
     final timeoutRaw =
         int.tryParse((data['display_timeout_seconds'] ?? '').toString());
     final alertIdRaw = (data['alert_id'] ?? '').toString().trim();
+    final notificationIdRaw = (data['notification_id'] ?? '').toString().trim();
+    final targetTypeRaw = (data['target_type'] ?? '').toString().trim();
+    final targetUrlRaw =
+        (data['target_url'] ?? data['url'] ?? data['link'] ?? '')
+            .toString()
+            .trim();
+    final targetScreenRaw =
+        (data['target_screen'] ?? data['screen'] ?? data['route'] ?? '')
+            .toString()
+            .trim();
+
     final msgId = alertIdRaw.isNotEmpty
         ? 'alert_$alertIdRaw'
         : ((message.messageId ?? '').trim().isNotEmpty
             ? message.messageId!.trim()
-            : 'fcm_${title.hashCode}_${body.hashCode}_${DateTime.now().millisecondsSinceEpoch ~/ 60000}');
+            : (notificationIdRaw.isNotEmpty
+                ? 'notif_$notificationIdRaw'
+                : 'fcm_${title.hashCode}_${body.hashCode}_${DateTime.now().millisecondsSinceEpoch ~/ 60000}'));
+
+    final androidTag = alertIdRaw.isNotEmpty
+        ? 'price_alert_$alertIdRaw'
+        : (notificationIdRaw.isNotEmpty ? 'push_notif_$notificationIdRaw' : null);
 
     return ParsedPushPayload(
       id: msgId,
@@ -122,9 +242,17 @@ class PushNotificationService {
       symbol: symbol,
       stockName: stockName.isNotEmpty ? stockName : symbol,
       changePercent: changePercent,
+      hasChangePercent: hasChangePercent,
       isGain: changePercent >= 0,
       displayTimeoutSeconds:
           timeoutRaw != null && timeoutRaw > 0 ? timeoutRaw : null,
+      targetType: targetTypeRaw.isNotEmpty ? targetTypeRaw : null,
+      targetUrl: targetUrlRaw.isNotEmpty ? targetUrlRaw : null,
+      targetScreen: targetScreenRaw.isNotEmpty ? targetScreenRaw : null,
+      targetSymbol: targetSymRaw.isNotEmpty ? targetSymRaw : null,
+      kind: kindRaw.isNotEmpty ? kindRaw : null,
+      notificationId: notificationIdRaw.isNotEmpty ? notificationIdRaw : null,
+      androidTag: androidTag,
     );
   }
 
@@ -133,7 +261,33 @@ class PushNotificationService {
     if (alertId != null && alertId.isNotEmpty) {
       return alertId.hashCode;
     }
+    if (parsed.notificationId != null && parsed.notificationId!.isNotEmpty) {
+      return 'notif_${parsed.notificationId}'.hashCode;
+    }
     return parsed.id.hashCode;
+  }
+
+  static String _dedupKeyFor(ParsedPushPayload parsed) {
+    if (parsed.alertId != null && parsed.alertId!.isNotEmpty) {
+      return 'alert_${parsed.alertId}';
+    }
+    if (parsed.notificationId != null && parsed.notificationId!.isNotEmpty) {
+      return 'notif_${parsed.notificationId}';
+    }
+    return 'msg_${parsed.id}';
+  }
+
+  static String _encodeLocalPayload(ParsedPushPayload parsed) {
+    return jsonEncode(<String, dynamic>{
+      'id': parsed.id,
+      if (parsed.alertId != null) 'alert_id': parsed.alertId,
+      if (parsed.symbol.isNotEmpty) 'symbol': parsed.symbol,
+      if (parsed.kind != null) 'kind': parsed.kind,
+      if (parsed.targetType != null) 'target_type': parsed.targetType,
+      if (parsed.targetUrl != null) 'target_url': parsed.targetUrl,
+      if (parsed.targetScreen != null) 'target_screen': parsed.targetScreen,
+      if (parsed.targetSymbol != null) 'target_symbol': parsed.targetSymbol,
+    });
   }
 
   static Future<void> handleBackgroundRemoteMessage(
@@ -154,8 +308,12 @@ class PushNotificationService {
           title: parsed.title.isNotEmpty ? parsed.title : 'تنبيه جديد',
           subtitle: parsed.body,
           changePercent: parsed.changePercent,
+          hasChangePercent: parsed.hasChangePercent,
           isGain: parsed.isGain,
           timestamp: DateTime.now(),
+          targetUrl: parsed.targetUrl,
+          targetScreen: parsed.targetScreen,
+          targetSymbol: parsed.targetSymbol,
           isRead: false,
         ),
       );
@@ -170,10 +328,12 @@ class PushNotificationService {
         title: parsed.title,
         body: parsed.body,
         id: _notificationIdFor(parsed),
+        tag: parsed.androidTag,
+        dedupKey: _dedupKeyFor(parsed),
         timeoutAfterMs: parsed.displayTimeoutSeconds != null
             ? parsed.displayTimeoutSeconds! * 1000
             : null,
-        payload: parsed.symbol,
+        payload: _encodeLocalPayload(parsed),
       );
     }
   }
@@ -379,9 +539,23 @@ class PushNotificationService {
     await _localNotifications.initialize(
       settings,
       onDidReceiveNotificationResponse: (details) {
-        _openedController.add(<String, dynamic>{
-          if (details.payload != null) 'payload': details.payload,
-        });
+        final rawPayload = details.payload?.trim() ?? '';
+        if (rawPayload.isEmpty) {
+          emitOpenedPayload(const <String, dynamic>{});
+          return;
+        }
+        try {
+          final decoded = jsonDecode(rawPayload);
+          if (decoded is Map<String, dynamic>) {
+            emitOpenedPayload(decoded);
+            return;
+          }
+          if (decoded is Map) {
+            emitOpenedPayload(Map<String, dynamic>.from(decoded));
+            return;
+          }
+        } catch (_) {}
+        emitOpenedPayload(<String, dynamic>{'symbol': rawPayload});
       },
     );
 
@@ -459,13 +633,25 @@ class PushNotificationService {
           title: parsed.title.isNotEmpty ? parsed.title : 'تنبيه جديد',
           subtitle: parsed.body,
           changePercent: parsed.changePercent,
+          hasChangePercent: parsed.hasChangePercent,
           isGain: parsed.isGain,
           timestamp: DateTime.now(),
+          targetUrl: parsed.targetUrl,
+          targetScreen: parsed.targetScreen,
+          targetSymbol: parsed.targetSymbol,
           isRead: false,
         ),
       );
     }
-    _openedController.add(message.data);
+    final openPayload = <String, dynamic>{
+      ...message.data,
+      if (parsed.targetUrl != null) 'target_url': parsed.targetUrl,
+      if (parsed.targetScreen != null) 'target_screen': parsed.targetScreen,
+      if (parsed.targetSymbol != null) 'target_symbol': parsed.targetSymbol,
+      if (parsed.symbol.isNotEmpty) 'symbol': parsed.symbol,
+      if (parsed.kind != null) 'kind': parsed.kind,
+    };
+    emitOpenedPayload(openPayload);
   }
 
   Future<String?> _fetchTokenWithTimeout() async {
@@ -482,8 +668,15 @@ class PushNotificationService {
 
   Future<void> _showForegroundNotification(RemoteMessage message) async {
     final parsed = parseRemoteMessage(message);
+    var alreadyTriggeredLocally = false;
     if (parsed.alertId != null && parsed.alertId!.isNotEmpty) {
-      await PriceAlertsService.instance.markTriggeredFromRemote(parsed.alertId!);
+      final newlyMarked = await PriceAlertsService.instance
+          .markTriggeredFromRemote(parsed.alertId!);
+      // If the local socket/worker had already triggered and shown this exact
+      // alert locally seconds ago, skip ringing/popping it a second time.
+      alreadyTriggeredLocally = !newlyMarked &&
+          PriceAlertsService.instance.alerts
+              .any((a) => a.id == parsed.alertId && a.isTriggered);
     }
     if (parsed.title.isEmpty && parsed.body.isEmpty) return;
 
@@ -495,11 +688,17 @@ class PushNotificationService {
         title: parsed.title.isNotEmpty ? parsed.title : 'تنبيه جديد',
         subtitle: parsed.body,
         changePercent: parsed.changePercent,
+        hasChangePercent: parsed.hasChangePercent,
         isGain: parsed.isGain,
         timestamp: DateTime.now(),
+        targetUrl: parsed.targetUrl,
+        targetScreen: parsed.targetScreen,
+        targetSymbol: parsed.targetSymbol,
         isRead: false,
       ),
     );
+
+    if (alreadyTriggeredLocally) return;
 
     if (!_localNotificationsReady) {
       await _initializeLocalNotifications();
@@ -516,10 +715,12 @@ class PushNotificationService {
       title: parsed.title,
       body: parsed.body,
       id: _notificationIdFor(parsed),
+      tag: parsed.androidTag,
+      dedupKey: _dedupKeyFor(parsed),
       timeoutAfterMs: parsed.displayTimeoutSeconds != null
           ? parsed.displayTimeoutSeconds! * 1000
           : null,
-      payload: parsed.symbol,
+      payload: _encodeLocalPayload(parsed),
     );
   }
 
@@ -527,10 +728,13 @@ class PushNotificationService {
     required String title,
     required String body,
     int? id,
+    String? tag,
+    String? dedupKey,
     int? timeoutAfterMs,
     String? payload,
   }) async {
     if (kIsWeb) return;
+    if (!markAndShouldShowLocal(dedupKey)) return;
     try {
       if (!_localNotificationsReady) {
         await _initializeLocalNotifications();
@@ -550,6 +754,7 @@ class PushNotificationService {
             importance: Importance.max,
             priority: Priority.high,
             icon: '@mipmap/ic_launcher',
+            tag: tag,
             playSound: true,
             enableVibration: true,
             enableLights: true,

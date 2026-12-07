@@ -1,4 +1,5 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 
 class SparklineChartWidget extends StatelessWidget {
   final List<double> data;
@@ -108,5 +109,9 @@ class _SparklinePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _SparklinePainter oldDelegate) => true;
+  bool shouldRepaint(covariant _SparklinePainter oldDelegate) {
+    return strokeColor != oldDelegate.strokeColor ||
+        fillColor != oldDelegate.fillColor ||
+        !listEquals(data, oldDelegate.data);
+  }
 }

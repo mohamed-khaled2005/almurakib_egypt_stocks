@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
 import '../core/api/api_client.dart';
@@ -10,6 +11,7 @@ import '../core/api/api_keys.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
 import '../core/utils/egx_symbol.dart';
+import 'app_manager_api_service.dart';
 
 const String kPriceAlertsBackgroundTaskId =
     'com.almurakib.egyptappstocks.priceAlertsCheck';
@@ -113,6 +115,41 @@ class BackgroundPriceAlertsWorker {
     try {
       await ApiKeys.restorePersistedOverrides();
       await PriceAlertsService.instance.reloadFromStorage();
+
+      // Reconcile server alert state first so alerts already pushed via FCM
+      // (is_triggered=true on server) are never fired a second time locally.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final deviceId = (prefs.getString('app_manager_device_id') ?? '').trim();
+        final token = (prefs.getString('app_manager_token') ?? '').trim();
+        if (deviceId.isNotEmpty || token.isNotEmpty) {
+          final api = AppManagerApiService();
+          final platform = defaultTargetPlatform == TargetPlatform.iOS
+              ? 'ios'
+              : 'android';
+          PriceAlertsService.bindRemoteSyncWithDeletesHandler(
+            (serialized, deletedIds) => api.syncPriceAlerts(
+              deviceId: deviceId,
+              platform: platform,
+              alerts: serialized,
+              deletedIds: deletedIds,
+              mergeOnly: true,
+              token: token.isNotEmpty ? token : null,
+            ),
+          );
+          final remoteAlerts = await api
+              .getPriceAlerts(
+                deviceId: deviceId,
+                token: token.isNotEmpty ? token : null,
+              )
+              .timeout(const Duration(seconds: 6));
+          await PriceAlertsService.instance.reconcileServerAlerts(
+            remoteAlerts,
+            additive: true,
+          );
+        }
+      } catch (_) {}
+
       final activeAlerts = PriceAlertsService.instance.alerts
           .where((a) => a.isActive && !a.isTriggered)
           .toList();
@@ -130,6 +167,7 @@ class BackgroundPriceAlertsWorker {
       if (symbols.isEmpty) return true;
 
       final pricesBySymbol = <String, double>{};
+      final changePercentsBySymbol = <String, double>{};
 
       // 1. LiveSocket-first check (works 24/7 all week, matching in-app live prices)
       try {
@@ -139,7 +177,18 @@ class BackgroundPriceAlertsWorker {
         );
         for (final entry in socketSnapshots.entries) {
           if (entry.value.price > 0) {
-            pricesBySymbol[EgxSymbol.qualify(entry.key)] = entry.value.price;
+            final q = EgxSymbol.qualify(entry.key);
+            pricesBySymbol[q] = entry.value.price;
+            final pct = entry.value.changePercent ??
+                (entry.value.previousClose != null &&
+                        entry.value.previousClose! > 0
+                    ? ((entry.value.price - entry.value.previousClose!) /
+                            entry.value.previousClose!) *
+                        100.0
+                    : null);
+            if (pct != null) {
+              changePercentsBySymbol[q] = pct;
+            }
           }
         }
       } catch (_) {}
@@ -185,17 +234,27 @@ class BackgroundPriceAlertsWorker {
                 ? rawPrice.toDouble()
                 : double.tryParse((rawPrice ?? '').toString()) ?? 0.0;
             if (price > 0) {
-              pricesBySymbol.putIfAbsent(
-                EgxSymbol.qualify(ticker),
-                () => price,
-              );
+              final q = EgxSymbol.qualify(ticker);
+              pricesBySymbol.putIfAbsent(q, () => price);
+              final rawChp =
+                  activeMap['chp'] ?? raw['chp'] ?? raw['change_percent'];
+              final pct = rawChp is num
+                  ? rawChp.toDouble()
+                  : double.tryParse(
+                      (rawChp ?? '').toString().replaceAll('%', '').trim());
+              if (pct != null) {
+                changePercentsBySymbol.putIfAbsent(q, () => pct);
+              }
             }
           }
         }
       }
 
       if (pricesBySymbol.isNotEmpty) {
-        await PriceAlertsService.instance.evaluatePricesMap(pricesBySymbol);
+        await PriceAlertsService.instance.evaluatePricesMap(
+          pricesBySymbol,
+          changePercentsBySymbol: changePercentsBySymbol,
+        );
       }
 
       final stillActive = PriceAlertsService.instance.alerts

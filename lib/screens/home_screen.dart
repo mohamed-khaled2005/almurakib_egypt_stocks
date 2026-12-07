@@ -12,6 +12,7 @@ import '../core/services/favorites_service.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/utils/formatters.dart';
 import '../providers/app_manager_provider.dart';
+import '../utils/app_lifecycle_refresh.dart';
 import '../widgets/sparkline_chart_widget.dart';
 import 'stock_detail_screen.dart';
 import 'stock_comparison_screen.dart';
@@ -40,6 +41,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   List<MarketIndexModel> _marketIndices = <MarketIndexModel>[];
   List<StockModel> _allStocks = <StockModel>[];
+  List<StockModel> _apiSentimentStocks = <StockModel>[];
   List<StockModel> _gainers = <StockModel>[];
   List<StockModel> _losers = <StockModel>[];
   List<StockModel> _favoriteStocks = <StockModel>[];
@@ -51,10 +53,15 @@ class _HomeScreenState extends State<HomeScreen> {
   VoidCallback? _favListener;
   Timer? _favDebounce;
   StreamSubscription<LiveQuoteUpdate>? _socketSub;
+  VoidCallback? _manualRefreshListener;
+  final GlobalKey<RefreshIndicatorState> _refreshIndicatorKey =
+      GlobalKey<RefreshIndicatorState>();
 
   @override
   void initState() {
     super.initState();
+
+    AppLifecycleSignals.registerTabRefreshKey(0, _refreshIndicatorKey);
 
     _favListener = () {
       _favDebounce?.cancel();
@@ -63,6 +70,13 @@ class _HomeScreenState extends State<HomeScreen> {
       });
     };
     FavoritesService.favoritesNotifier.addListener(_favListener!);
+
+    _manualRefreshListener = () {
+      if (mounted) {
+        _loadData(forceRefresh: false, showLoading: false);
+      }
+    };
+    AppLifecycleSignals.manualRefreshTick.addListener(_manualRefreshListener!);
 
     _socketSub = LiveSocketService.instance.priceStream.listen(_onLiveQuote);
 
@@ -76,7 +90,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    AppLifecycleSignals.unregisterTabRefreshKey(0, _refreshIndicatorKey);
     _socketSub?.cancel();
+    if (_manualRefreshListener != null) {
+      AppLifecycleSignals.manualRefreshTick
+          .removeListener(_manualRefreshListener!);
+    }
     _favDebounce?.cancel();
     if (_favListener != null) {
       FavoritesService.favoritesNotifier.removeListener(_favListener!);
@@ -150,11 +169,18 @@ class _HomeScreenState extends State<HomeScreen> {
     return result;
   }
 
-  Future<void> _loadData({bool forceRefresh = false}) async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _loadData({
+    bool forceRefresh = false,
+    bool showLoading = true,
+  }) async {
+    if (showLoading) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    } else if (_error != null) {
+      setState(() => _error = null);
+    }
 
     try {
       final favSymbols = await FavoritesService.getFavorites();
@@ -176,9 +202,8 @@ class _HomeScreenState extends State<HomeScreen> {
       ]);
 
       var indices = results[0] as List<MarketIndexModel>;
-      var allStocks = StockService.mergeLatestSocketQuotes(
-        results[1] as List<StockModel>,
-      );
+      final rawApiStocks = results[1] as List<StockModel>;
+      var allStocks = StockService.mergeLatestSocketQuotes(rawApiStocks);
 
       // Separate gainers and losers (price > 0 to avoid zero-price anomalies)
       final gainers = allStocks.where((s) => s.price > 0 && s.changePercent > 0).toList()
@@ -204,6 +229,7 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _marketIndices = indices;
         _allStocks = allStocks;
+        _apiSentimentStocks = rawApiStocks;
         _gainers = gainers;
         _losers = losers;
         _favoriteStocks = favStocks;
@@ -334,17 +360,24 @@ class _HomeScreenState extends State<HomeScreen> {
             changePercent: -0.06,
           );
 
-    // Sentiment counts
-    final gCount = _allStocks.where((s) => s.changePercent > 0).length;
-    final lCount = _allStocks.where((s) => s.changePercent < 0).length;
-    final nCount = _allStocks.where((s) => s.changePercent == 0).length;
-    final totalCount = (gCount + lCount + nCount) > 0 ? (gCount + lCount + nCount) : 1;
+    // Sentiment counts are pinned to the latest REST API / manual refresh snapshot
+    // (never re-jittered by live WebSocket ticks on individual stocks).
+    final sentimentSource =
+        _apiSentimentStocks.isNotEmpty ? _apiSentimentStocks : _allStocks;
+    final gCount = sentimentSource.where((s) => s.changePercent > 0).length;
+    final lCount = sentimentSource.where((s) => s.changePercent < 0).length;
+    final nCount = sentimentSource.where((s) => s.changePercent == 0).length;
+    final actualTotal = gCount + lCount + nCount;
+    final totalCount = actualTotal > 0 ? actualTotal : 1;
 
     final isMarketOpen = MarketStatusModel.calculateCurrentStatus().isOpen;
 
     return RefreshIndicator(
+      key: _refreshIndicatorKey,
       color: const Color(0xFFC1121F),
-      onRefresh: () => _loadData(forceRefresh: true),
+      onRefresh: () => AppLifecycleSignals.handleTabPullToRefresh(
+        fallbackRefresh: () => _loadData(forceRefresh: true),
+      ),
       child: ListView(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         children: [
@@ -354,7 +387,7 @@ class _HomeScreenState extends State<HomeScreen> {
           const SizedBox(height: 14),
 
           // 2. Market Sentiment Bar (صاعد / ثابت / هابط)
-          _buildSentimentBar(gCount, nCount, lCount, totalCount),
+          _buildSentimentBar(gCount, nCount, lCount, totalCount, actualTotal),
 
           const SizedBox(height: 16),
 
@@ -564,109 +597,150 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildSentimentBar(int gCount, int nCount, int lCount, int total) {
+  Widget _buildSentimentBar(
+    int gCount,
+    int nCount,
+    int lCount,
+    int total,
+    int displayTotal,
+  ) {
     final gFlex = (gCount * 100 / total).clamp(5, 90).toInt();
     final nFlex = (nCount * 100 / total).clamp(5, 90).toInt();
     final lFlex = (lCount * 100 / total).clamp(5, 90).toInt();
 
-    return Column(
-      children: [
-        // Multi-color segmented bar (Red on left, Grey in middle, Green on right in RTL)
-        ClipRRect(
-          borderRadius: BorderRadius.circular(3),
-          child: SizedBox(
-            height: 6,
-            child: Row(
-              textDirection: TextDirection.rtl,
-              children: [
-                Expanded(
-                  flex: gFlex > 0 ? gFlex : 1,
-                  child: Container(color: const Color(0xFF16A34A)),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE5E7EB)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            textDirection: TextDirection.rtl,
+            children: [
+              const Text(
+                'توزيع الأسهم في السوق',
+                style: TextStyle(
+                  fontFamily: 'Tajawal',
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF1E293B),
                 ),
-                const SizedBox(width: 2),
-                Expanded(
-                  flex: nFlex > 0 ? nFlex : 1,
-                  child: Container(color: const Color(0xFF9CA3AF)),
-                ),
-                const SizedBox(width: 2),
-                Expanded(
-                  flex: lFlex > 0 ? lFlex : 1,
-                  child: Container(color: const Color(0xFFDC2626)),
-                ),
-              ],
-            ),
-          ),
-        ),
-
-        const SizedBox(height: 6),
-
-        // Labels underneath:
-        // Right in RTL: ▲ صاعد (arrow before text in RTL)
-        // Center: — ثابت
-        // Left in RTL: ▼ هابط (arrow before text in RTL)
-        const Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          textDirection: TextDirection.rtl,
-          children: [
-            // Right: ▲ صاعد
-            Row(
-              textDirection: TextDirection.rtl,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TriangleArrow(
-                  isUp: true,
-                  color: Color(0xFF16A34A),
-                  width: 10,
-                  height: 8,
-                ),
-                SizedBox(width: 4),
+              ),
+              if (displayTotal > 0)
                 Text(
-                  'صاعد',
-                  style: TextStyle(
+                  '$displayTotal سهم',
+                  style: const TextStyle(
                     fontFamily: 'Tajawal',
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFF16A34A),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF64748B),
                   ),
                 ),
-              ],
-            ),
-            // Center: — ثابت
-            Text(
-              '— ثابت',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: Color(0xFF6B7280),
+            ],
+          ),
+          const SizedBox(height: 8),
+          // Multi-color segmented bar (Red on left, Grey in middle, Green on right in RTL)
+          ClipRRect(
+            borderRadius: BorderRadius.circular(3),
+            child: SizedBox(
+              height: 6,
+              child: Row(
+                textDirection: TextDirection.rtl,
+                children: [
+                  Expanded(
+                    flex: gFlex > 0 ? gFlex : 1,
+                    child: Container(color: const Color(0xFF16A34A)),
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    flex: nFlex > 0 ? nFlex : 1,
+                    child: Container(color: const Color(0xFF9CA3AF)),
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    flex: lFlex > 0 ? lFlex : 1,
+                    child: Container(color: const Color(0xFFDC2626)),
+                  ),
+                ],
               ),
             ),
-            // Left: ▼ هابط
-            Row(
-              textDirection: TextDirection.rtl,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TriangleArrow(
-                  isUp: false,
-                  color: Color(0xFFDC2626),
-                  width: 10,
-                  height: 8,
-                ),
-                SizedBox(width: 4),
-                Text(
-                  'هابط',
-                  style: TextStyle(
-                    fontFamily: 'Tajawal',
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFFDC2626),
+          ),
+
+          const SizedBox(height: 6),
+
+          // Labels underneath:
+          // Right in RTL: ▲ صاعد (arrow before text in RTL)
+          // Center: — ثابت
+          // Left in RTL: ▼ هابط (arrow before text in RTL)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            textDirection: TextDirection.rtl,
+            children: [
+              // Right: ▲ صاعد
+              Row(
+                textDirection: TextDirection.rtl,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const TriangleArrow(
+                    isUp: true,
+                    color: Color(0xFF16A34A),
+                    width: 10,
+                    height: 8,
                   ),
+                  const SizedBox(width: 4),
+                  Text(
+                    'صاعد ($gCount)',
+                    style: const TextStyle(
+                      fontFamily: 'Tajawal',
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF16A34A),
+                    ),
+                  ),
+                ],
+              ),
+              // Center: — ثابت
+              Text(
+                '— ثابت ($nCount)',
+                style: const TextStyle(
+                  fontFamily: 'Tajawal',
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF6B7280),
                 ),
-              ],
-            ),
-          ],
-        ),
-      ],
+              ),
+              // Left: ▼ هابط
+              Row(
+                textDirection: TextDirection.rtl,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const TriangleArrow(
+                    isUp: false,
+                    color: Color(0xFFDC2626),
+                    width: 10,
+                    height: 8,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    'هابط ($lCount)',
+                    style: const TextStyle(
+                      fontFamily: 'Tajawal',
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFFDC2626),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

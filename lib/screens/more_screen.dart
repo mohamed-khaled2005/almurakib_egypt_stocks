@@ -11,6 +11,7 @@ import 'auth_screen.dart';
 import 'contact_screen.dart';
 import 'currency_converter_screen.dart';
 import 'educational_content_screen.dart';
+import 'notifications_screen.dart';
 import 'our_apps_screen.dart';
 import 'price_alerts_screen.dart';
 import 'profile_completion_screen.dart';
@@ -180,6 +181,19 @@ class MoreScreen extends StatelessWidget {
                 _buildSectionTitle('أدوات السوق'),
                 const SizedBox(height: 8),
                 _buildMenuCard([
+                  _MenuItem(
+                    title: 'الإشعارات',
+                    assetIcon: 'assets/icons/Vector (10).png',
+                    icon: Icons.notifications_none_rounded,
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const NotificationsScreen(),
+                        ),
+                      );
+                    },
+                  ),
                   _MenuItem(
                     title: 'تنبيهات الأسعار',
                     assetIcon: 'assets/icons/Vector (10).png',
@@ -903,12 +917,18 @@ class MoreScreen extends StatelessWidget {
                               shape: BoxShape.circle,
                             ),
                             alignment: Alignment.center,
-                            child: Image.asset(
-                              item.assetIcon,
-                              width: 18,
-                              height: 18,
-                              color: const Color(0xFF475569),
-                            ),
+                            child: item.icon != null
+                                ? Icon(
+                                    item.icon,
+                                    size: 20,
+                                    color: const Color(0xFF475569),
+                                  )
+                                : Image.asset(
+                                    item.assetIcon,
+                                    width: 18,
+                                    height: 18,
+                                    color: const Color(0xFF475569),
+                                  ),
                           ),
                           const SizedBox(width: 14),
                           Text(
@@ -1058,11 +1078,13 @@ class MoreScreen extends StatelessWidget {
 class _MenuItem {
   final String title;
   final String assetIcon;
+  final IconData? icon;
   final VoidCallback onTap;
 
   const _MenuItem({
     required this.title,
     required this.assetIcon,
+    this.icon,
     required this.onTap,
   });
 }

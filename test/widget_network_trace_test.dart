@@ -79,6 +79,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late List<String> requestedPaths;
+  late List<Uri> requestedUrls;
 
   setUpAll(() async {
     await initializeDateFormatting('en');
@@ -87,6 +88,7 @@ void main() {
 
   setUp(() async {
     requestedPaths = <String>[];
+    requestedUrls = <Uri>[];
     SharedPreferences.setMockInitialValues(<String, Object>{
       'favorite_stocks': <String>['EGX:COMI'],
       'manager_cached_stock_translations': jsonEncode(<String, dynamic>{
@@ -117,6 +119,7 @@ void main() {
     ApiClient.testHttpClient = MockClient((request) async {
       final path = request.url.path;
       requestedPaths.add(path);
+      requestedUrls.add(request.url);
 
       if (path.endsWith('/indices_latest')) {
         return http.Response(
@@ -242,7 +245,7 @@ void main() {
     await tester.pump();
   });
 
-  testWidgets('StockDetailScreen makes 1 history call, zero dividend/get_profile/profile calls, and lazy-loads tabs', (tester) async {
+  testWidgets('StockDetailScreen makes 1d + 15m history calls without duplicates, zero dividend/get_profile/profile calls, and lazy-loads tabs', (tester) async {
     final seedStock = StockModel(
       id: 'EGX:COMI',
       symbol: 'EGX:COMI',
@@ -277,8 +280,14 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Only 1 history call + 1 latest (cold cache) = 2 total HTTP calls on entry!
-    expect(requestedPaths.where((p) => p.endsWith('/history')).length, 1);
+    // Expect distinct non-duplicate 1d (chart) and 15m (24h sparkline) history calls + 1 latest call on entry.
+    final historyUrls =
+        requestedUrls.where((u) => u.path.endsWith('/history')).toList();
+    expect(historyUrls.length, 2);
+    expect(
+      historyUrls.map((u) => u.queryParameters['period']).toSet(),
+      <String>{'1d', '15m'},
+    );
     expect(requestedPaths.where((p) => p.endsWith('/latest')).length, 1);
     expect(requestedPaths.where((p) => p.endsWith('/dividend')).length, 0);
     expect(requestedPaths.where((p) => p.endsWith('/get_profile')).length, 0);

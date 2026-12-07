@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -348,6 +349,115 @@ void main() {
       expect(PriceAlertsService.instance.alerts.single.isTriggered, isTrue);
       await NotificationsScreen.syncUnreadCountFromStorage();
       expect(NotificationsScreen.unreadCountNotifier.value, 2);
+    });
+
+    testWidgets(
+        'NotificationsScreen header title renders without truncation or overflow on compact screens',
+        (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(340, 760));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(NotificationsScreen.hasSeededKey, true);
+      await prefs.setStringList(NotificationsScreen.storageKey, <String>[
+        jsonEncode(
+          AppNotificationItem(
+            id: 'ui_header_test_1',
+            symbol: 'EGX:COMI',
+            stockName: 'التجاري الدولي',
+            title: '🔔 تنبيه وصول السعر المستهدف',
+            subtitle:
+                'وصل سهم البنك التجاري الدولي إلى 125.90 ج.م (تجاوز السعر المستهدف 124.00 ج.م)',
+            changePercent: 2.45,
+            hasChangePercent: true,
+            isGain: true,
+            timestamp: DateTime.now(),
+            isRead: false,
+          ).toJson(),
+        ),
+      ]);
+
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: Size(340, 760),
+              textScaler: TextScaler.linear(1.25),
+            ),
+            child: NotificationsScreen(),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(tester.takeException(), isNull);
+      final titleFinder = find.text('الإشعارات');
+      expect(titleFinder, findsOneWidget);
+
+      final titleRect = tester.getRect(titleFinder);
+      final appBarRect = tester.getRect(find.byType(AppBar));
+      expect(titleRect.width, greaterThan(40));
+      expect(titleRect.left, greaterThanOrEqualTo(appBarRect.left));
+      expect(titleRect.right, lessThanOrEqualTo(appBarRect.right));
+      expect(find.text('قراءة الكل'), findsOneWidget);
+      expect(find.byTooltip('مسح جميع الإشعارات'), findsOneWidget);
+
+      final itemTitleWidget =
+          tester.widget<Text>(find.text('🔔 تنبيه وصول السعر المستهدف'));
+      expect(itemTitleWidget.maxLines, greaterThanOrEqualTo(3));
+      final itemSubtitleWidget = tester.widget<Text>(
+        find.text(
+          'وصل سهم البنك التجاري الدولي إلى 125.90 ج.م (تجاوز السعر المستهدف 124.00 ج.م)',
+        ),
+      );
+      expect(itemSubtitleWidget.maxLines, greaterThanOrEqualTo(5));
+      expect(find.text('+2.45%'), findsOneWidget);
+    });
+
+    test('StockService.expireFreshnessWindows forces immediate re-fetch on manual refresh',
+        () async {
+      StockService.resetAllCachesForTest();
+
+      var advanceHits = 0;
+      ApiClient.testHttpClient = MockClient((request) async {
+        if (request.url.path.endsWith('/advance')) {
+          advanceHits++;
+          return http.Response(
+            jsonEncode(<String, dynamic>{
+              'status': true,
+              'response': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'ticker': 'EGX:COMI',
+                  'name': 'CIB',
+                  'active': <String, dynamic>{
+                    'c': 100.0 + advanceHits,
+                    'ch': 1.0,
+                    'chp': 1.0,
+                  },
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        return http.Response('{"status":true,"response":[]}', 200);
+      });
+
+      final first = await StockService.getStocksList(perPage: 500, page: 1);
+      expect(first.single.price, 101.0);
+      expect(advanceHits, 1);
+
+      // Even immediately within 2s, expireFreshnessWindows allows real refresh.
+      StockService.expireFreshnessWindows();
+      final second = await StockService.getStocksList(
+        perPage: 500,
+        page: 1,
+        forceRefresh: true,
+      );
+      expect(second.single.price, 102.0);
+      expect(advanceHits, 2);
     });
   });
 }

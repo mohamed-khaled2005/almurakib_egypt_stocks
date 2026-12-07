@@ -1,13 +1,18 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'dart:async';
+import 'package:flutter/material.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/models/stock_model.dart';
 import '../core/services/favorites_service.dart';
+import '../core/services/stock_service.dart';
 import '../core/services/translation_service.dart';
 import '../core/utils/constants.dart';
+import '../core/utils/egx_symbol.dart';
 import '../models/manual_ad_model.dart';
 import '../models/remote_ui_config_model.dart';
+import '../services/push_notification_service.dart';
 import '../widgets/ad_banner_card.dart';
 import '../providers/app_manager_provider.dart';
 import '../utils/app_lifecycle_refresh.dart';
@@ -30,6 +35,7 @@ import 'price_alerts_screen.dart';
 import 'profile_completion_screen.dart';
 import 'notifications_screen.dart';
 import 'stock_comparison_screen.dart';
+import 'stock_detail_screen.dart';
 import 'stock_search_screen.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
@@ -65,6 +71,7 @@ class _AppShellScreenState extends State<AppShellScreen> {
   bool _hasTriggeredUpdateCheck = false;
   String? _lastCheckedUpdateVersion;
   bool _didClearUpdateDismissOnUnavailable = false;
+  StreamSubscription<Map<String, dynamic>>? _notificationOpenSub;
 
   int get _homeTabIndex => 0;
   int get _marketTodayTabIndex => 1;
@@ -97,9 +104,18 @@ class _AppShellScreenState extends State<AppShellScreen> {
     LiveSocketService.instance.init();
     PriceAlertsService.instance.init();
     AppLifecycleSignals.resumeTick.addListener(_onResumeSignal);
+    AppLifecycleSignals.bindFullRefreshHandler(_handleCoordinatedFullRefresh);
+    _notificationOpenSub = PushNotificationService
+        .instance.onNotificationOpened
+        .listen(_handleOpenedPushPayload);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      final pendingPush =
+          PushNotificationService.instance.consumePendingOpenedPayload();
+      if (pendingPush != null) {
+        unawaited(_handleOpenedPushPayload(pendingPush));
+      }
       FirstTimeHint.showRefreshHint(
         context: context,
         targetKey: _refreshHintKey,
@@ -112,7 +128,9 @@ class _AppShellScreenState extends State<AppShellScreen> {
 
   @override
   void dispose() {
+    _notificationOpenSub?.cancel();
     AppLifecycleSignals.resumeTick.removeListener(_onResumeSignal);
+    AppLifecycleSignals.unbindFullRefreshHandler(_handleCoordinatedFullRefresh);
     super.dispose();
   }
 
@@ -186,6 +204,11 @@ class _AppShellScreenState extends State<AppShellScreen> {
   }
 
   DateTime? _lastResumeRefreshAt;
+  Future<void>? _inFlightRefresh;
+
+  Future<void> _handleCoordinatedFullRefresh({bool showSnackBar = false}) {
+    return _onRefresh(showSnackBar: showSnackBar, force: true);
+  }
 
   void _onResumeSignal() {
     if (!mounted || _refreshing) return;
@@ -199,16 +222,64 @@ class _AppShellScreenState extends State<AppShellScreen> {
   }
 
   Future<void> _onRefresh({bool showSnackBar = true, bool force = true}) async {
-    if (_refreshing) return;
+    final existing = _inFlightRefresh;
+    if (existing != null) {
+      await existing;
+      return;
+    }
 
-    setState(() => _refreshing = true);
+    final future = _executeFullRefresh(
+      showSnackBar: showSnackBar,
+      force: force,
+    );
+    _inFlightRefresh = future;
+    if (force) {
+      AppLifecycleSignals.trackActiveFullRefresh(future);
+    }
+
+    try {
+      await future;
+    } finally {
+      if (identical(_inFlightRefresh, future)) {
+        _inFlightRefresh = null;
+      }
+    }
+  }
+
+  Future<void> _executeFullRefresh({
+    required bool showSnackBar,
+    required bool force,
+  }) async {
+    if (mounted) {
+      setState(() => _refreshing = true);
+    }
+    if (force && showSnackBar) {
+      AppLifecycleSignals.isRefreshingNotifier.value = true;
+    }
 
     try {
       await Future.wait<void>(<Future<void>>[
         TranslationService.getTranslations(forceRefresh: force),
         context.read<AppManagerProvider>().refreshManagedContent(force: force),
       ]);
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      if (force) {
+        LiveSocketService.instance.ensureConnected();
+        StockService.expireFreshnessWindows();
+        await Future.wait<void>(<Future<void>>[
+          StockService.getMarketIndices(forceRefresh: true),
+          StockService.getStocksList(
+            perPage: 500,
+            page: 1,
+            forceRefresh: true,
+          ),
+          NotificationsScreen.syncUnreadCountFromStorage(),
+        ]);
+        AppLifecycleSignals.triggerManualRefresh();
+      }
+      await Future<void>.delayed(
+        Duration(milliseconds: showSnackBar ? 350 : 200),
+      );
 
       if (!mounted || !showSnackBar) return;
 
@@ -244,6 +315,7 @@ class _AppShellScreenState extends State<AppShellScreen> {
         ),
       );
     } finally {
+      AppLifecycleSignals.isRefreshingNotifier.value = false;
       if (mounted) {
         setState(() => _refreshing = false);
       }
@@ -363,6 +435,170 @@ class _AppShellScreenState extends State<AppShellScreen> {
         const SnackBar(content: Text('تعذر فتح الرابط الآن.')),
       );
     }
+  }
+
+  Future<void> _handleOpenedPushPayload(Map<String, dynamic> data) async {
+    if (!mounted) return;
+    final targetUrl =
+        (data['target_url'] ?? data['url'] ?? data['link'] ?? '')
+            .toString()
+            .trim();
+    if (targetUrl.isNotEmpty) {
+      await _launchExternalLink(targetUrl);
+      return;
+    }
+
+    final rawScreen =
+        (data['target_screen'] ?? data['screen'] ?? data['route'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
+    final kind = (data['kind'] ?? '').toString().trim().toLowerCase();
+    final rawSymbol = (data['target_symbol'] ??
+            data['symbol'] ??
+            data['ticker'] ??
+            data['payload'] ??
+            '')
+        .toString()
+        .trim();
+
+    if (rawScreen.isEmpty) {
+      if ((kind == 'price_alert' ||
+              kind == 'egypt_index_price_alert' ||
+              (data['alert_id'] ?? '').toString().trim().isNotEmpty) &&
+          rawSymbol.isNotEmpty) {
+        await _openStockOrIndexFromPush(
+          rawSymbol,
+          isIndex: kind == 'egypt_index_price_alert' ||
+              EgxSymbol.isEgxIndex(rawSymbol),
+        );
+      }
+      return;
+    }
+
+    if (Navigator.of(context).canPop()) {
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    }
+
+    switch (rawScreen) {
+      case 'home':
+        _setIndex(_homeTabIndex);
+        break;
+      case 'market_today':
+      case 'gainers':
+      case 'losers':
+        _setIndex(_marketTodayTabIndex);
+        break;
+      case 'indices':
+      case 'market_indices':
+        _setIndex(_indicesTabIndex);
+        break;
+      case 'all_stocks':
+      case 'stocks':
+        _setIndex(_allStocksTabIndex);
+        break;
+      case 'favorites':
+        _setIndex(_favoritesTabIndex);
+        break;
+      case 'price_alerts':
+      case 'alerts':
+        if (!mounted) return;
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(builder: (_) => const PriceAlertsScreen()),
+        );
+        break;
+      case 'notifications':
+        if (!mounted) return;
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(builder: (_) => const NotificationsScreen()),
+        );
+        break;
+      case 'comparison':
+        if (!mounted) return;
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+              builder: (_) => const StockComparisonScreen()),
+        );
+        break;
+      case 'converter':
+        if (!mounted) return;
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+              builder: (_) => const CurrencyConverterScreen()),
+        );
+        break;
+      case 'stock':
+        if (rawSymbol.isNotEmpty) {
+          await _openStockOrIndexFromPush(
+            rawSymbol,
+            isIndex: EgxSymbol.isEgxIndex(rawSymbol),
+          );
+        }
+        break;
+    }
+  }
+
+  Future<void> _openStockOrIndexFromPush(
+    String rawSymbol, {
+    bool isIndex = false,
+  }) async {
+    final canonical = EgxSymbol.qualify(rawSymbol);
+    if (canonical.isEmpty || !mounted) return;
+
+    StockModel? resolved;
+    if (!isIndex) {
+      final cached = StockService.resolveCachedSymbols(<String>[canonical]);
+      if (cached.isNotEmpty) {
+        resolved = cached.first;
+      } else {
+        try {
+          final fetched = await StockService.getBySymbols(<String>[canonical]);
+          if (fetched.isNotEmpty) {
+            resolved = fetched.first;
+          }
+        } catch (_) {}
+      }
+    } else {
+      try {
+        final indices = await StockService.getMarketIndices();
+        for (final idx in indices) {
+          if (TranslationService.matchIndexSymbols(idx.ticker, canonical)) {
+            resolved = idx.toStockModel();
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+
+    final clean = EgxSymbol.stripExchange(canonical);
+    final arName = TranslationService.getArabicNameDirect(
+      id: clean,
+      symbol: canonical,
+    );
+    final targetStock = resolved ??
+        StockModel(
+          id: clean,
+          symbol: canonical,
+          name: clean,
+          arabicName: arName,
+          price: 0.0,
+          change: 0.0,
+          changePercent: 0.0,
+          type: isIndex ? 'index' : 'stock',
+          subType: isIndex ? '' : 'common',
+        );
+
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => StockDetailScreen(stock: targetStock),
+      ),
+    );
   }
 
   void _maybeShowPopupAd(AppManagerProvider manager) {
@@ -942,6 +1178,23 @@ class _AppShellScreenState extends State<AppShellScreen> {
                                 context,
                                 MaterialPageRoute(
                                   builder: (_) => const CurrencyConverterScreen(),
+                                ),
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 6),
+                          _buildActionTile(
+                            title: 'الإشعارات',
+                            icon: Icons.notifications_none_rounded,
+                            compact: compact,
+                            onTap: () {
+                              if (closeOnSelect && Navigator.of(context).canPop()) {
+                                Navigator.of(context).pop();
+                              }
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => const NotificationsScreen(),
                                 ),
                               );
                             },

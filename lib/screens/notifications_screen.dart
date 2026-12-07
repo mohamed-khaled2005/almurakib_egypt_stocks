@@ -7,12 +7,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/models/stock_model.dart';
+import '../core/services/live_socket_service.dart';
 import '../core/services/stock_service.dart';
 import '../core/utils/egx_symbol.dart';
 import '../services/push_notification_service.dart';
+import '../widgets/chevron_right_icon.dart';
+import '../widgets/stock_logo_widget.dart';
 import 'price_alerts_screen.dart';
 import 'stock_detail_screen.dart';
-import '../widgets/chevron_right_icon.dart';
 
 class AppNotificationItem {
   final String id;
@@ -21,8 +23,12 @@ class AppNotificationItem {
   final String title;
   final String subtitle;
   final double changePercent;
+  final bool hasChangePercent;
   final bool isGain;
   final DateTime timestamp;
+  final String? targetUrl;
+  final String? targetScreen;
+  final String? targetSymbol;
   bool isRead;
 
   AppNotificationItem({
@@ -32,8 +38,12 @@ class AppNotificationItem {
     required this.title,
     required this.subtitle,
     required this.changePercent,
+    this.hasChangePercent = false,
     required this.isGain,
     required this.timestamp,
+    this.targetUrl,
+    this.targetScreen,
+    this.targetSymbol,
     this.isRead = false,
   });
 
@@ -45,23 +55,41 @@ class AppNotificationItem {
       'title': title,
       'subtitle': subtitle,
       'changePercent': changePercent,
+      'hasChangePercent': hasChangePercent,
       'isGain': isGain,
       'timestamp': timestamp.toIso8601String(),
+      if (targetUrl != null && targetUrl!.trim().isNotEmpty)
+        'targetUrl': targetUrl!.trim(),
+      if (targetScreen != null && targetScreen!.trim().isNotEmpty)
+        'targetScreen': targetScreen!.trim(),
+      if (targetSymbol != null && targetSymbol!.trim().isNotEmpty)
+        'targetSymbol': targetSymbol!.trim(),
       'isRead': isRead,
     };
   }
 
   factory AppNotificationItem.fromJson(Map<String, dynamic> json) {
+    final pct = (json['changePercent'] as num?)?.toDouble() ?? 0.0;
     return AppNotificationItem(
       id: (json['id'] ?? '').toString(),
       symbol: (json['symbol'] ?? '').toString(),
       stockName: (json['stockName'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
       subtitle: (json['subtitle'] ?? '').toString(),
-      changePercent: (json['changePercent'] as num?)?.toDouble() ?? 0.0,
+      changePercent: pct,
+      hasChangePercent: json['hasChangePercent'] == true || pct != 0.0,
       isGain: json['isGain'] == true,
       timestamp: DateTime.tryParse(json['timestamp']?.toString() ?? '') ??
           DateTime.now(),
+      targetUrl: (json['targetUrl'] ?? '').toString().trim().isEmpty
+          ? null
+          : json['targetUrl'].toString().trim(),
+      targetScreen: (json['targetScreen'] ?? '').toString().trim().isEmpty
+          ? null
+          : json['targetScreen'].toString().trim(),
+      targetSymbol: (json['targetSymbol'] ?? '').toString().trim().isEmpty
+          ? null
+          : json['targetSymbol'].toString().trim(),
       isRead: json['isRead'] == true,
     );
   }
@@ -155,6 +183,9 @@ class _NotificationsScreenState extends State<NotificationsScreen>
   @override
   void initState() {
     super.initState();
+    _allStocks = List<StockModel>.from(
+      StockService.cachedStocks ?? const <StockModel>[],
+    );
     WidgetsBinding.instance.addObserver(this);
     _loadAll();
   }
@@ -235,8 +266,8 @@ class _NotificationsScreenState extends State<NotificationsScreen>
       _loadBannerState(),
       _checkNotificationStatus(),
       _loadNotifications(),
+      _loadStocksInBackground(),
     ]);
-    _loadStocksInBackground();
   }
 
   Future<void> _loadBannerState() async {
@@ -484,23 +515,46 @@ class _NotificationsScreenState extends State<NotificationsScreen>
       _updateUnreadCount();
       await _saveNotificationsList();
     }
+    if (!mounted) return;
 
-    final cleanSymbol = EgxSymbol.stripExchange(item.symbol);
-    final egxSymbol = EgxSymbol.qualify(item.symbol);
-    final matchedStock = _allStocks.firstWhere(
-      (s) =>
-          EgxSymbol.matches(s.symbol, item.symbol) ||
-          s.id.toUpperCase() == cleanSymbol,
-      orElse: () => StockModel(
-        id: cleanSymbol,
-        symbol: egxSymbol,
-        name: item.stockName,
-        arabicName: item.stockName,
-        price: 24.50,
-        change: 0.99,
-        changePercent: item.changePercent,
-      ),
-    );
+    final url = item.targetUrl?.trim() ?? '';
+    if (url.isNotEmpty) {
+      await PushNotificationService.instance.openTargetFromPayload(<String, dynamic>{
+        'target_type': 'url',
+        'target_url': url,
+      }, context: context);
+      return;
+    }
+
+    final screen = item.targetScreen?.trim() ?? '';
+    if (screen.isNotEmpty) {
+      await PushNotificationService.instance.openTargetFromPayload(<String, dynamic>{
+        'target_type': 'page',
+        'target_screen': screen,
+        if ((item.targetSymbol ?? item.symbol).trim().isNotEmpty)
+          'target_symbol': (item.targetSymbol ?? item.symbol).trim(),
+      }, context: context);
+      return;
+    }
+
+    final resolved = _resolveStockTarget(item);
+    final targetSym = resolved.$1;
+    if (targetSym.isEmpty) {
+      return;
+    }
+
+    final cleanSymbol = EgxSymbol.stripExchange(targetSym);
+    final egxSymbol = EgxSymbol.qualify(targetSym);
+    final matchedStock = resolved.$2 ??
+        StockModel(
+          id: cleanSymbol,
+          symbol: egxSymbol,
+          name: item.stockName.isNotEmpty ? item.stockName : cleanSymbol,
+          arabicName: item.stockName.isNotEmpty ? item.stockName : null,
+          price: 0.0,
+          change: 0.0,
+          changePercent: item.changePercent,
+        );
 
     if (mounted) {
       Navigator.push(
@@ -742,8 +796,11 @@ class _NotificationsScreenState extends State<NotificationsScreen>
         backgroundColor: const Color(0xFFFEFEFE),
         appBar: AppBar(
           backgroundColor: Colors.white,
+          surfaceTintColor: Colors.transparent,
           elevation: 0,
           scrolledUnderElevation: 0,
+          toolbarHeight: 58,
+          leadingWidth: 52,
           leading: IconButton(
             icon: const ChevronRightIcon(
               color: Color(0xFF374151),
@@ -752,39 +809,38 @@ class _NotificationsScreenState extends State<NotificationsScreen>
             onPressed: () => Navigator.pop(context),
           ),
           centerTitle: true,
-          title: const Text(
-            'الإشعارات',
-            style: TextStyle(
-              fontFamily: 'Tajawal',
-              fontSize: 17.5,
-              fontWeight: FontWeight.w800,
-              color: Color(0xFF111827),
+          title: const FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              'الإشعارات',
+              maxLines: 1,
+              softWrap: false,
+              style: TextStyle(
+                fontFamily: 'Tajawal',
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
+                height: 1.25,
+                color: Color(0xFF111827),
+              ),
             ),
           ),
           actions: [
-            if (_notifications.isNotEmpty && unreadCount > 0)
-              TextButton(
-                onPressed: _markAllAsRead,
-                child: const Text(
-                  'قراءة الكل',
-                  style: TextStyle(
-                    fontFamily: 'Tajawal',
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: Color(0xFFDC2626),
+            IconButton(
+              onPressed: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => const PriceAlertsScreen(),
                   ),
-                ),
+                );
+              },
+              tooltip: 'تنبيهات الأسعار',
+              icon: const Icon(
+                Icons.add_alert_outlined,
+                color: Color(0xFFC1121F),
+                size: 22,
               ),
-            if (_notifications.isNotEmpty)
-              IconButton(
-                onPressed: _showClearAllConfirmDialog,
-                tooltip: 'مسح جميع الإشعارات',
-                icon: const Icon(
-                  Icons.delete_sweep_outlined,
-                  color: Color(0xFF64748B),
-                  size: 22,
-                ),
-              ),
+            ),
             const SizedBox(width: 4),
           ],
         ),
@@ -795,7 +851,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
               )
             : _notifications.isEmpty
                 ? _buildEmptyState()
-                : _buildNotificationsList(),
+                : _buildNotificationsList(unreadCount),
       ),
     );
   }
@@ -906,7 +962,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
   // STATE B: NOTIFICATIONS LIST (Image 3 & 4)
   // ==========================================
 
-  Widget _buildNotificationsList() {
+  Widget _buildNotificationsList(int unreadCount) {
     final now = DateTime.now();
 
     // Grouping: اليوم, أمس, أقدم
@@ -936,6 +992,8 @@ class _NotificationsScreenState extends State<NotificationsScreen>
         if (!_bannerDismissed && !_areNotificationsEnabled)
           _buildWarningBanner(),
 
+        _buildListActionsBar(unreadCount),
+
         // 2. Section: اليوم
         if (todayItems.isNotEmpty)
           _buildSection(title: 'اليوم', items: todayItems),
@@ -948,6 +1006,103 @@ class _NotificationsScreenState extends State<NotificationsScreen>
         if (olderItems.isNotEmpty)
           _buildSection(title: 'أقدم', items: olderItems),
       ],
+    );
+  }
+
+  Widget _buildListActionsBar(int unreadCount) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 2),
+      child: Row(
+        textDirection: TextDirection.rtl,
+        children: [
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '${_notifications.length} إشعار',
+                    style: const TextStyle(
+                      fontFamily: 'Tajawal',
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF475569),
+                    ),
+                  ),
+                ),
+                if (unreadCount > 0)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFFEF2F2),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: const Color(0xFFFECACA)),
+                    ),
+                    child: Text(
+                      '$unreadCount غير مقروء',
+                      style: const TextStyle(
+                        fontFamily: 'Tajawal',
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFDC2626),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (unreadCount > 0)
+            TextButton.icon(
+              onPressed: _markAllAsRead,
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFFDC2626),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: const Icon(Icons.done_all_rounded, size: 16),
+              label: const Text(
+                'قراءة الكل',
+                style: TextStyle(
+                  fontFamily: 'Tajawal',
+                  fontSize: 13,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+            ),
+          const SizedBox(width: 4),
+          IconButton(
+            onPressed: _showClearAllConfirmDialog,
+            tooltip: 'مسح جميع الإشعارات',
+            constraints: const BoxConstraints.tightFor(
+              width: 36,
+              height: 36,
+            ),
+            padding: EdgeInsets.zero,
+            icon: const Icon(
+              Icons.delete_sweep_outlined,
+              color: Color(0xFF64748B),
+              size: 20,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1111,10 +1266,130 @@ class _NotificationsScreenState extends State<NotificationsScreen>
   // NOTIFICATION ITEM ROW
   // ==========================================
 
+  List<StockModel> get _stockPool =>
+      _allStocks.isNotEmpty ? _allStocks : (StockService.cachedStocks ?? const <StockModel>[]);
+
+  (String, StockModel?) _resolveStockTarget(AppNotificationItem item) {
+    final pool = _stockPool;
+    final explicitSym = item.symbol.trim().isNotEmpty
+        ? item.symbol.trim()
+        : (item.targetSymbol?.trim() ?? '');
+
+    if (explicitSym.isNotEmpty) {
+      final clean = EgxSymbol.stripExchange(explicitSym);
+      for (final s in pool) {
+        if (EgxSymbol.matches(s.symbol, explicitSym) ||
+            s.id.toUpperCase() == clean) {
+          return (explicitSym, s);
+        }
+      }
+      return (explicitSym, null);
+    }
+
+    final haystack = '${item.stockName} ${item.title} ${item.subtitle}'.trim();
+    if (haystack.isEmpty) {
+      return ('', null);
+    }
+
+    final haystackUpper = haystack.toUpperCase();
+    final haystackLower = haystack.toLowerCase();
+
+    for (final s in pool) {
+      final ticker = EgxSymbol.stripExchange(s.symbol).trim();
+      if (ticker.length >= 3 &&
+          RegExp('(^|[^A-Z0-9])${RegExp.escape(ticker)}([^A-Z0-9]|\$)')
+              .hasMatch(haystackUpper)) {
+        return (s.symbol, s);
+      }
+
+      final arName = (s.arabicName ?? '').trim().toLowerCase();
+      if (arName.length >= 4 && haystackLower.contains(arName)) {
+        return (s.symbol, s);
+      }
+
+      final enName = s.name.trim().toLowerCase();
+      if (enName.length >= 4 && haystackLower.contains(enName)) {
+        return (s.symbol, s);
+      }
+    }
+
+    if (haystackUpper.contains('EGX30') ||
+        haystackUpper.contains('EGX 30') ||
+        haystack.contains('المؤشر الرئيسي')) {
+      return ('EGX:EGX30', null);
+    }
+    if (haystackUpper.contains('EGX70')) {
+      return ('EGX:EGX70EWI', null);
+    }
+
+    return ('', null);
+  }
+
+  double? _resolveDisplayChangePercent(
+    AppNotificationItem item, {
+    String? effectiveSymbol,
+    StockModel? matchedStock,
+  }) {
+    if (item.changePercent != 0.0) {
+      return item.changePercent;
+    }
+
+    final resolvedSym = (effectiveSymbol ??
+            (item.symbol.trim().isNotEmpty
+                ? item.symbol.trim()
+                : (item.targetSymbol?.trim() ?? '')))
+        .trim();
+
+    if (matchedStock != null && matchedStock.changePercent != 0.0) {
+      return matchedStock.changePercent;
+    }
+
+    if (resolvedSym.isNotEmpty) {
+      final clean = EgxSymbol.stripExchange(resolvedSym);
+      for (final s in _stockPool) {
+        if (EgxSymbol.matches(s.symbol, resolvedSym) ||
+            s.id.toUpperCase() == clean) {
+          if (s.changePercent != 0.0) {
+            return s.changePercent;
+          }
+          break;
+        }
+      }
+
+      final live = LiveSocketService.instance.getLatestPrice(resolvedSym);
+      if (live != null &&
+          live.changePercent != null &&
+          live.changePercent != 0.0) {
+        return live.changePercent!;
+      }
+    }
+
+    if (item.hasChangePercent && resolvedSym.isNotEmpty) {
+      return item.changePercent;
+    }
+
+    return null;
+  }
+
   Widget _buildNotificationItemRow(AppNotificationItem item) {
-    final isGain = item.isGain;
-    final changeSign = item.changePercent >= 0 ? '+' : '';
-    final changeText = '$changeSign${item.changePercent.toStringAsFixed(2)}%';
+    final resolvedTarget = _resolveStockTarget(item);
+    final effectiveSymbol = resolvedTarget.$1;
+    final matchedStock = resolvedTarget.$2;
+
+    final resolvedPct = _resolveDisplayChangePercent(
+      item,
+      effectiveSymbol: effectiveSymbol,
+      matchedStock: matchedStock,
+    );
+    final hasPct = resolvedPct != null;
+    final pctValue = resolvedPct ?? 0.0;
+    final isGain = hasPct ? pctValue >= 0 : item.isGain;
+    final changeSign = pctValue > 0 ? '+' : '';
+    final changeText = '$changeSign${pctValue.toStringAsFixed(2)}%';
+    final hasTargetUrl = item.targetUrl?.trim().isNotEmpty ?? false;
+    final hasActionTarget = hasTargetUrl ||
+        (item.targetScreen?.trim().isNotEmpty ?? false) ||
+        effectiveSymbol.isNotEmpty;
 
     return InkWell(
       onTap: () => _onNotificationTap(item),
@@ -1138,7 +1413,19 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                   ),
                   clipBehavior: Clip.antiAlias,
                   alignment: Alignment.center,
-                  child: _buildStockLogo(item.symbol),
+                  child: (matchedStock != null || effectiveSymbol.isNotEmpty)
+                      ? _buildStockLogo(
+                          effectiveSymbol,
+                          matchedStock: matchedStock,
+                          fallbackName: item.stockName,
+                        )
+                      : Icon(
+                          hasTargetUrl
+                              ? Icons.open_in_new_rounded
+                              : Icons.notifications_active_rounded,
+                          color: const Color(0xFFC1121F),
+                          size: 22,
+                        ),
                 ),
                 if (!item.isRead)
                   Positioned(
@@ -1158,7 +1445,7 @@ class _NotificationsScreenState extends State<NotificationsScreen>
 
             const SizedBox(width: 12),
 
-            // 2. Middle: Title, Subtitle, Time
+            // 2. Middle: Full Title, Subtitle, Time + Change Pill
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1166,77 +1453,108 @@ class _NotificationsScreenState extends State<NotificationsScreen>
                 children: [
                   Text(
                     item.title,
-                    maxLines: 1,
+                    maxLines: 3,
+                    softWrap: true,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontFamily: 'Tajawal',
                       fontSize: 14,
                       fontWeight: FontWeight.w800,
+                      height: 1.35,
                       color: Color(0xFF1E293B),
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    item.subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontFamily: 'Tajawal',
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: Color(0xFF64748B),
+                  if (item.subtitle.trim().isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      item.subtitle,
+                      maxLines: 5,
+                      softWrap: true,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: 'Tajawal',
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        height: 1.4,
+                        color: Color(0xFF64748B),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    _formatTime(item.timestamp),
-                    style: const TextStyle(
-                      fontFamily: 'Tajawal',
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: Color(0xFF94A3B8),
-                    ),
+                  ],
+                  const SizedBox(height: 7),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        _formatTime(item.timestamp),
+                        style: const TextStyle(
+                          fontFamily: 'Tajawal',
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: Color(0xFF94A3B8),
+                        ),
+                      ),
+                      if (hasPct)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: pctValue == 0
+                                ? const Color(0xFFF1F5F9)
+                                : (isGain
+                                    ? const Color(0xFFDCFCE7)
+                                    : const Color(0xFFFEE2E2)),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (pctValue != 0)
+                                Icon(
+                                  isGain
+                                      ? Icons.arrow_drop_up_rounded
+                                      : Icons.arrow_drop_down_rounded,
+                                  size: 15,
+                                  color: isGain
+                                      ? const Color(0xFF16A34A)
+                                      : const Color(0xFFDC2626),
+                                ),
+                              Text(
+                                changeText,
+                                textDirection: TextDirection.ltr,
+                                style: TextStyle(
+                                  fontFamily: 'Tajawal',
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: pctValue == 0
+                                      ? const Color(0xFF475569)
+                                      : (isGain
+                                          ? const Color(0xFF16A34A)
+                                          : const Color(0xFFDC2626)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
                   ),
                 ],
               ),
             ),
 
-            const SizedBox(width: 8),
-
-            // 3. Left: Change Percentage Pill Badge
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color:
-                    isGain ? const Color(0xFFDCFCE7) : const Color(0xFFFEE2E2),
-                borderRadius: BorderRadius.circular(6),
+            if (hasActionTarget) ...[
+              const SizedBox(width: 8),
+              Icon(
+                hasTargetUrl
+                    ? Icons.open_in_new_rounded
+                    : Icons.arrow_back_ios_new_rounded,
+                size: 15,
+                color: const Color(0xFFC1121F),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    isGain
-                        ? Icons.arrow_drop_up_rounded
-                        : Icons.arrow_drop_down_rounded,
-                    size: 15,
-                    color: isGain
-                        ? const Color(0xFF16A34A)
-                        : const Color(0xFFDC2626),
-                  ),
-                  Text(
-                    changeText,
-                    style: TextStyle(
-                      fontFamily: 'Tajawal',
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
-                      color: isGain
-                          ? const Color(0xFF16A34A)
-                          : const Color(0xFFDC2626),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            ],
           ],
         ),
       ),
@@ -1282,140 +1600,38 @@ class _NotificationsScreenState extends State<NotificationsScreen>
   // LOGO BUILDER
   // ==========================================
 
-  Widget _buildStockLogo(String symbol) {
-    final sym = symbol.toUpperCase();
-
-    // 1. COMI (Commercial International Bank)
-    if (sym.contains('COMI')) {
-      return Center(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-          decoration: BoxDecoration(
-            color: const Color(0xFF003B70),
-            borderRadius: BorderRadius.circular(5),
-          ),
-          child: const Text(
-            'CIB',
-            style: TextStyle(
-              fontFamily: 'Tajawal',
-              fontWeight: FontWeight.w900,
-              fontSize: 12,
-              color: Colors.white,
-              letterSpacing: 0.5,
-            ),
+  Widget _buildStockLogo(
+    String symbol, {
+    StockModel? matchedStock,
+    String fallbackName = '',
+  }) {
+    if (matchedStock == null && EgxSymbol.isEgxIndex(symbol)) {
+      return Container(
+        width: 42,
+        height: 42,
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFF1F2),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: const Center(
+          child: Icon(
+            Icons.show_chart_rounded,
+            size: 22,
+            color: Color(0xFFC1121F),
           ),
         ),
       );
     }
 
-    // 2. ALEX (Alexandria Cement / Amreyah)
-    if (sym.contains('ALEX') || sym.contains('AMR')) {
-      return const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'AC',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontWeight: FontWeight.w900,
-                fontSize: 14,
-                color: Color(0xFF0F172A),
-                height: 1.0,
-              ),
-            ),
-            Text(
-              'AMREYAH CEMENT',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontWeight: FontWeight.w800,
-                fontSize: 4.5,
-                color: Color(0xFF64748B),
-                height: 1.0,
-              ),
-            ),
-            Text(
-              'أسمنت العامرية',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontWeight: FontWeight.w700,
-                fontSize: 4.5,
-                color: Color(0xFF0F172A),
-                height: 1.0,
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    // 3. APPC (Abu Qir Fertilizers)
-    if (sym.contains('APPC') || sym.contains('ABUK')) {
-      return Center(
-        child: Container(
-          width: 32,
-          height: 32,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(color: const Color(0xFF1D4ED8), width: 1.5),
-          ),
-          child: const Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.factory_rounded, size: 14, color: Color(0xFF1D4ED8)),
-              Text(
-                'أبوقير',
-                style: TextStyle(
-                  fontFamily: 'Tajawal',
-                  fontSize: 5,
-                  fontWeight: FontWeight.w900,
-                  color: Color(0xFF1D4ED8),
-                  height: 1.0,
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    // 4. TMGH (Talaat Moustafa Group)
-    if (sym.contains('TMGH') || sym.contains('TMG')) {
-      return const Center(
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.business_rounded, size: 12, color: Color(0xFFB45309)),
-            SizedBox(width: 2),
-            Text(
-              'TMG',
-              style: TextStyle(
-                fontFamily: 'Tajawal',
-                fontWeight: FontWeight.w900,
-                fontSize: 11,
-                color: Color(0xFFB45309),
-                letterSpacing: 0.5,
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-
-    // Fallback Monogram
-    final raw = sym.contains(':') ? sym.split(':').last : sym;
-    final initials = raw.length >= 2 ? raw.substring(0, 2) : raw;
-
-    return Center(
-      child: Text(
-        initials,
-        style: const TextStyle(
-          fontFamily: 'Tajawal',
-          fontWeight: FontWeight.w900,
-          color: Color(0xFFDC2626),
-          fontSize: 13,
-        ),
-      ),
+    return StockLogoWidget(
+      stock: matchedStock,
+      symbol: symbol,
+      logoUrl: matchedStock?.selfLogo,
+      name: matchedStock?.displayName ??
+          (fallbackName.isNotEmpty ? fallbackName : symbol),
+      size: 42,
+      borderRadius: 10,
+      showBorder: false,
     );
   }
 }
