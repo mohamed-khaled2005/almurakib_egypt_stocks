@@ -124,7 +124,7 @@ class AppManagerApiService {
     final now = DateTime.now();
     if (_rateLimitedUntil != null && now.isBefore(_rateLimitedUntil!)) {
       throw const AppManagerApiException(
-        'Too many requests. Cooling down.',
+        'تم إرسال عدة طلبات متتالية. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.',
         statusCode: 429,
       );
     }
@@ -192,6 +192,16 @@ class AppManagerApiService {
           final retryAfter = int.tryParse(response.headers['retry-after'] ?? '');
           _rateLimitedUntil = DateTime.now().add(
             Duration(seconds: (retryAfter ?? 30).clamp(15, 180)),
+          );
+          final serverMsg = _extractMessage(data)?.trim() ?? '';
+          final isGenericThrottle = serverMsg.isEmpty ||
+              serverMsg.toLowerCase().contains('too many attempts') ||
+              serverMsg.toLowerCase().contains('too many requests');
+          throw AppManagerApiException(
+            isGenericThrottle
+                ? 'تم إرسال عدة طلبات متتالية. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.'
+                : serverMsg,
+            statusCode: 429,
           );
         }
 
