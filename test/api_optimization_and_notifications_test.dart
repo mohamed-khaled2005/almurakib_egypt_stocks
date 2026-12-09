@@ -9,11 +9,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:egyptian_stock_monitor/core/api/api_client.dart';
 import 'package:egyptian_stock_monitor/core/api/api_endpoints.dart';
+import 'package:egyptian_stock_monitor/core/services/live_socket_service.dart';
 import 'package:egyptian_stock_monitor/core/services/price_alerts_service.dart';
 import 'package:egyptian_stock_monitor/core/services/stock_service.dart';
 import 'package:egyptian_stock_monitor/core/services/translation_service.dart';
 import 'package:egyptian_stock_monitor/core/utils/egx_symbol.dart';
 import 'package:egyptian_stock_monitor/screens/notifications_screen.dart';
+import 'package:egyptian_stock_monitor/services/background_price_alerts_worker.dart';
 import 'package:egyptian_stock_monitor/services/push_notification_service.dart';
 
 void main() {
@@ -458,6 +460,82 @@ void main() {
       );
       expect(second.single.price, 102.0);
       expect(advanceHits, 2);
+    });
+
+    test(
+        'BackgroundPriceAlertsWorker uses LiveSocket only and never falls back to REST API',
+        () async {
+      PriceAlertsService.instance.resetForTest();
+      LiveSocketService.instance.resetForTest();
+      addTearDown(() {
+        LiveSocketService.instance.resetForTest();
+        PriceAlertsService.instance.resetForTest();
+      });
+
+      final sphtAlert = StockPriceAlert(
+        id: 'alert_spht_socket_only',
+        symbol: 'EGX:SPHT',
+        stockName: 'الشمس بيراميدز',
+        targetPrice: 1.39,
+        direction: AlertDirection.above,
+        createdAt: DateTime.now(),
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'stock_price_alerts_v1',
+        <String>[jsonEncode(sphtAlert.toJson())],
+      );
+
+      var restHits = 0;
+      ApiClient.testHttpClient = MockClient((request) async {
+        restHits++;
+        return http.Response(
+          jsonEncode(<String, dynamic>{
+            'status': true,
+            'response': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'ticker': 'EGX:SPHT',
+                'exchange': 'EGX',
+                'active': <String, dynamic>{'c': 1.42, 'chp': 0},
+              },
+            ],
+          }),
+          200,
+        );
+      });
+
+      // Case 1: LiveSocket returns empty/timeout -> REST must NOT be called and alert must NOT fire.
+      LiveSocketService.snapshotFetcherForTest = (_) async => <String, LivePriceUpdate>{};
+      final okEmpty = await BackgroundPriceAlertsWorker.runBackgroundCheck();
+      expect(okEmpty, isTrue);
+      expect(restHits, 0);
+      expect(PriceAlertsService.instance.alerts.single.isTriggered, isFalse);
+
+      // Case 2: LiveSocket returns real price 1.38 (below 1.39) -> stays untriggered with 0 REST calls.
+      LiveSocketService.snapshotFetcherForTest = (_) async => <String, LivePriceUpdate>{
+        'EGX:SPHT': LivePriceUpdate(
+          symbol: 'EGX:SPHT',
+          price: 1.38,
+          changePercent: 20.0,
+          receivedAt: DateTime.now(),
+        ),
+      };
+      await BackgroundPriceAlertsWorker.runBackgroundCheck();
+      expect(restHits, 0);
+      expect(PriceAlertsService.instance.alerts.single.isTriggered, isFalse);
+
+      // Case 3: LiveSocket crosses target (1.40 >= 1.39) -> triggers strictly from LiveSocket, 0 REST calls.
+      LiveSocketService.snapshotFetcherForTest = (_) async => <String, LivePriceUpdate>{
+        'EGX:SPHT': LivePriceUpdate(
+          symbol: 'EGX:SPHT',
+          price: 1.40,
+          changePercent: 20.0,
+          receivedAt: DateTime.now(),
+        ),
+      };
+      await BackgroundPriceAlertsWorker.runBackgroundCheck();
+      expect(restHits, 0);
+      expect(PriceAlertsService.instance.alerts.single.isTriggered, isTrue);
     });
   });
 }

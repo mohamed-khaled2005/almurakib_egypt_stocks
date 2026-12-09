@@ -182,8 +182,13 @@ class LiveSocketService {
       Set<String>.unmodifiable(_subscribedSymbols);
 
   @visibleForTesting
+  static Future<Map<String, LivePriceUpdate>> Function(List<String> symbols)?
+      snapshotFetcherForTest;
+
+  @visibleForTesting
   void resetForTest() {
     stop();
+    snapshotFetcherForTest = null;
     _subscribedSymbols.clear();
     _latestPrices.clear();
     _activeAuthKey = null;
@@ -269,6 +274,11 @@ class LiveSocketService {
     String? overrideUrl,
     String? overrideKey,
   }) async {
+    final testFetcher = snapshotFetcherForTest;
+    if (testFetcher != null) {
+      return testFetcher(symbols);
+    }
+
     final normalized = <String>{};
     for (final raw in symbols) {
       final norm = EgxSymbol.qualify(raw);

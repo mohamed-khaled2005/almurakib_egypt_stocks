@@ -5,8 +5,6 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:workmanager/workmanager.dart';
 
-import '../core/api/api_client.dart';
-import '../core/api/api_endpoints.dart';
 import '../core/api/api_keys.dart';
 import '../core/services/live_socket_service.dart';
 import '../core/services/price_alerts_service.dart';
@@ -169,11 +167,12 @@ class BackgroundPriceAlertsWorker {
       final pricesBySymbol = <String, double>{};
       final changePercentsBySymbol = <String, double>{};
 
-      // 1. LiveSocket-first check (works 24/7 all week, matching in-app live prices)
+      // LiveSocket-only check (no REST fallback) so background alerts match
+      // in-app WebSocket prices and do not add REST API load.
       try {
         final socketSnapshots = await LiveSocketService.fetchSnapshotBatch(
           symbols,
-          timeout: const Duration(seconds: 4),
+          timeout: const Duration(seconds: 6),
         );
         for (final entry in socketSnapshots.entries) {
           if (entry.value.price > 0) {
@@ -192,63 +191,6 @@ class BackgroundPriceAlertsWorker {
           }
         }
       } catch (_) {}
-
-      // 2. REST API fallback ONLY for symbols with no WebSocket response
-      final missingSymbols =
-          symbols.where((s) => !pricesBySymbol.containsKey(s)).toList();
-
-      if (missingSymbols.isNotEmpty) {
-        final data = await ApiClient.get(
-          ApiEndpoints.latest(
-            symbol: missingSymbols.join(','),
-            getProfile: false,
-            type: 'stock',
-            subType: 'common',
-          ),
-          forceRefresh: true,
-          cacheTtl: Duration.zero,
-        );
-
-        final resp = data['response'];
-        if (resp is List && resp.isNotEmpty) {
-          for (final raw in resp.whereType<Map>()) {
-            final ticker =
-                (raw['ticker'] ?? raw['symbol'] ?? raw['s'] ?? '')
-                    .toString()
-                    .trim();
-            if (ticker.isEmpty) continue;
-            final exchange = (raw['exchange'] ?? '').toString();
-            if (exchange.isNotEmpty &&
-                !exchange.toUpperCase().contains('EGX')) {
-              continue;
-            }
-            if (EgxSymbol.exchangeOf(ticker).isNotEmpty &&
-                !EgxSymbol.isEgx(ticker)) {
-              continue;
-            }
-
-            final activeMap = raw['active'] is Map ? raw['active'] as Map : raw;
-            final rawPrice =
-                activeMap['c'] ?? raw['c'] ?? raw['price'] ?? raw['last'];
-            final price = rawPrice is num
-                ? rawPrice.toDouble()
-                : double.tryParse((rawPrice ?? '').toString()) ?? 0.0;
-            if (price > 0) {
-              final q = EgxSymbol.qualify(ticker);
-              pricesBySymbol.putIfAbsent(q, () => price);
-              final rawChp =
-                  activeMap['chp'] ?? raw['chp'] ?? raw['change_percent'];
-              final pct = rawChp is num
-                  ? rawChp.toDouble()
-                  : double.tryParse(
-                      (rawChp ?? '').toString().replaceAll('%', '').trim());
-              if (pct != null) {
-                changePercentsBySymbol.putIfAbsent(q, () => pct);
-              }
-            }
-          }
-        }
-      }
 
       if (pricesBySymbol.isNotEmpty) {
         await PriceAlertsService.instance.evaluatePricesMap(
