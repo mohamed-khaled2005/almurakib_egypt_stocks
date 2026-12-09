@@ -3,7 +3,7 @@ description: تطبيق مراقب الأسهم المصرية - تطبيق اح
 
 publish_to: 'none'
 
-version: 5.0.35+35
+version: 5.0.36+36
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
